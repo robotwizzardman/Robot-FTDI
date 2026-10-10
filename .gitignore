@@ -1,0 +1,15 @@
+# Build outputs (make). Everything needed to compile stays in the repository,
+# including opencv-5.x, glfw-master, imgui-master, glm, libmpsse and libftd2xx.
+/build/
+/*.exe
+/libopencv_*.dll
+
+# positions.csv (robot encoder positions) and imgui.ini (window layout) ARE tracked,
+# so another computer continues where the last one stopped: pull before work,
+# push after work. A stale positions.csv means wrong positions: if unsure, run homing.
+
+# Diagnostic logs (written while "zbieraj dane diagnostyczne" is checked)
+/esp_debug.csv
+/imu_debug.csv
+/ftdi_timing.csv
+/output.csv
