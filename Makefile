@@ -174,8 +174,16 @@ GLFW_CMAKE_OPTIONS := \
 # imgcodecs and videoio, all present in the system OpenCV 4.
 OPENCV_FROM_SYSTEM := 1
 OPENCV_STAMP :=
-OPENCV_CFLAGS := $(shell pkg-config --cflags opencv4)
-OPENCV_SYSTEM_LIBS := $(shell pkg-config --libs-only-L opencv4) \
+# pkg-config name: opencv4 (OpenCV 4), opencv on older distributions (OpenCV 3).
+OPENCV_PKG := $(shell pkg-config --exists opencv4 2>/dev/null && echo opencv4 || \
+	(pkg-config --exists opencv 2>/dev/null && echo opencv))
+ifeq ($(OPENCV_PKG),)
+ifneq ($(MAKECMDGOALS),clean)
+$(error System OpenCV not found by pkg-config. Install: sudo apt install pkg-config libopencv-dev)
+endif
+endif
+OPENCV_CFLAGS := $(shell pkg-config --cflags $(OPENCV_PKG))
+OPENCV_SYSTEM_LIBS := $(shell pkg-config --libs-only-L $(OPENCV_PKG)) \
 	-lopencv_videoio -lopencv_imgcodecs -lopencv_imgproc -lopencv_core
 
 
