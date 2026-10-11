@@ -169,8 +169,20 @@ GLFW_CMAKE_OPTIONS := \
 # OpenCV
 # ------------------------------------------------------------
 
+# Image codecs are built from OpenCV's own 3rdparty sources (as on Windows),
+# so a system libjpeg/libpng (or an Anaconda copy) cannot break the link.
+# Formats the application does not use are disabled.
 OPENCV_PLATFORM_OPTIONS := \
-	-DWITH_V4L=ON
+	-DWITH_V4L=ON \
+	-DBUILD_JPEG=ON \
+	-DBUILD_PNG=ON \
+	-DBUILD_ZLIB=ON \
+	-DWITH_TIFF=OFF \
+	-DWITH_WEBP=OFF \
+	-DWITH_OPENJPEG=OFF \
+	-DWITH_JASPER=OFF \
+	-DWITH_OPENEXR=OFF \
+	-DWITH_AVIF=OFF
 
 OPENCV_LIB_DIR := $(OPENCV_INSTALL_DIR)/lib
 OPENCV_BIN_DIR := $(OPENCV_INSTALL_DIR)/lib
