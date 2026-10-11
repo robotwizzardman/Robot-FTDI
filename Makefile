@@ -141,8 +141,7 @@ INCLUDES := \
 LDFLAGS := \
 	-L$(LIB_BUILD_DIR) \
 	-L$(LIBFTD2XX_ROOT) \
-	-Wl,-rpath,'$$ORIGIN/$(LIB_BUILD_DIR)' \
-	-Wl,-rpath,'$$ORIGIN/$(OPENCV_INSTALL_DIR)/lib'
+	-Wl,-rpath,'$$ORIGIN/$(LIB_BUILD_DIR)'
 
 LDLIBS := \
 	-lmpsse \
@@ -169,23 +168,15 @@ GLFW_CMAKE_OPTIONS := \
 # OpenCV
 # ------------------------------------------------------------
 
-# JPEG: the system libjpeg (package libjpeg-dev) - the bundled libjpeg-turbo of
-# this OpenCV tree fails to link on Linux (undefined jpeg_* / jinit_* symbols).
-# PNG and zlib: OpenCV's own sources. Formats the application does not use are disabled.
-OPENCV_PLATFORM_OPTIONS := \
-	-DWITH_V4L=ON \
-	-DBUILD_JPEG=OFF \
-	-DBUILD_PNG=ON \
-	-DBUILD_ZLIB=ON \
-	-DWITH_TIFF=OFF \
-	-DWITH_WEBP=OFF \
-	-DWITH_OPENJPEG=OFF \
-	-DWITH_JASPER=OFF \
-	-DWITH_OPENEXR=OFF \
-	-DWITH_AVIF=OFF
-
-OPENCV_LIB_DIR := $(OPENCV_INSTALL_DIR)/lib
-OPENCV_BIN_DIR := $(OPENCV_INSTALL_DIR)/lib
+# OpenCV from the system (package libopencv-dev), found with pkg-config.
+# The bundled opencv-5.x is built only on Windows: on Linux its build failed
+# to link (bundled libjpeg-turbo). The application needs core, imgproc,
+# imgcodecs and videoio, all present in the system OpenCV 4.
+OPENCV_FROM_SYSTEM := 1
+OPENCV_STAMP :=
+OPENCV_CFLAGS := $(shell pkg-config --cflags opencv4)
+OPENCV_SYSTEM_LIBS := $(shell pkg-config --libs-only-L opencv4) \
+	-lopencv_videoio -lopencv_imgcodecs -lopencv_imgproc -lopencv_core
 
 
 # ------------------------------------------------------------
@@ -218,9 +209,15 @@ endif
 INCLUDES += \
 	-I$(IMGUI_ROOT) \
 	-I$(IMGUI_ROOT)/backends \
-	-I$(GLFW_INSTALL_DIR)/include \
+	-I$(GLFW_INSTALL_DIR)/include
+
+ifeq ($(OPENCV_FROM_SYSTEM),1)
+INCLUDES += $(OPENCV_CFLAGS)
+else
+INCLUDES += \
 	-I$(OPENCV_INSTALL_DIR)/include \
 	-I$(OPENCV_INSTALL_DIR)/include/opencv4
+endif
 
 
 # ============================================================
@@ -330,6 +327,10 @@ OPENCV_LIBS = \
 	$(OPENCV_IMGPROC_LIB) \
 	$(OPENCV_CORE_LIB)
 
+ifeq ($(OPENCV_FROM_SYSTEM),1)
+OPENCV_LIBS = $(OPENCV_SYSTEM_LIBS)
+endif
+
 
 # ============================================================
 # Main targets
@@ -438,6 +439,8 @@ $(GLFW_STAMP):
 # OpenCV
 # ============================================================
 
+# Bundled OpenCV build (Windows). On Linux the system OpenCV is used instead.
+ifneq ($(OPENCV_FROM_SYSTEM),1)
 $(OPENCV_STAMP):
 
 	@cmake -E echo "========================================"
@@ -483,6 +486,7 @@ $(OPENCV_STAMP):
 		--config Release
 
 	@cmake -E touch "$(OPENCV_STAMP)"
+endif
 
 
 # ============================================================
