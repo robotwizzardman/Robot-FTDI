@@ -169,12 +169,12 @@ GLFW_CMAKE_OPTIONS := \
 # OpenCV
 # ------------------------------------------------------------
 
-# Image codecs are built from OpenCV's own 3rdparty sources (as on Windows),
-# so a system libjpeg/libpng (or an Anaconda copy) cannot break the link.
-# Formats the application does not use are disabled.
+# JPEG: the system libjpeg (package libjpeg-dev) - the bundled libjpeg-turbo of
+# this OpenCV tree fails to link on Linux (undefined jpeg_* / jinit_* symbols).
+# PNG and zlib: OpenCV's own sources. Formats the application does not use are disabled.
 OPENCV_PLATFORM_OPTIONS := \
 	-DWITH_V4L=ON \
-	-DBUILD_JPEG=ON \
+	-DBUILD_JPEG=OFF \
 	-DBUILD_PNG=ON \
 	-DBUILD_ZLIB=ON \
 	-DWITH_TIFF=OFF \
