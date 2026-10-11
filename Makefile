@@ -19,6 +19,10 @@ OPENCV_BUILD_DIR := $(THIRD_PARTY_BUILD)/opencv
 OPENCV_INSTALL_DIR := $(THIRD_PARTY_BUILD)/opencv-install
 OPENCV_STAMP := $(OPENCV_INSTALL_DIR)/.built
 
+# Parallel jobs for the GLFW and OpenCV builds. Without a limit CMake runs
+# unlimited jobs, which can exhaust RAM (OpenCV). Override: make JOBS=4
+JOBS ?= 2
+
 
 # ============================================================
 # OS detection
@@ -409,7 +413,7 @@ $(GLFW_STAMP):
 	cmake \
 		--build "$(GLFW_BUILD_DIR)" \
 		--config Release \
-		--parallel
+		--parallel $(JOBS)
 
 	cmake \
 		--install "$(GLFW_BUILD_DIR)" \
@@ -460,7 +464,7 @@ $(OPENCV_STAMP):
 	cmake \
 		--build "$(OPENCV_BUILD_DIR)" \
 		--config Release \
-		--parallel
+		--parallel $(JOBS)
 
 	cmake \
 		--install "$(OPENCV_BUILD_DIR)" \
