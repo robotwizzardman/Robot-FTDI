@@ -141,7 +141,8 @@ INCLUDES := \
 LDFLAGS := \
 	-L$(LIB_BUILD_DIR) \
 	-L$(LIBFTD2XX_ROOT) \
-	-Wl,-rpath,'$$ORIGIN/$(LIB_BUILD_DIR)'
+	-Wl,-rpath,'$$ORIGIN/$(LIB_BUILD_DIR)' \
+	-Wl,-rpath,'$$ORIGIN/$(LIBFTD2XX_ROOT)'
 
 LDLIBS := \
 	-lmpsse \
