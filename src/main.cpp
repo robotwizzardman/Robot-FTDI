@@ -421,8 +421,33 @@ private:
         const bool changed = autoRequest >= 0 || setManual;
         if (!poll && !changed) return;
         if (changed) state.error.clear();
+#ifdef _WIN32
         if (autoRequest >= 0 && !camera.set(cv::CAP_PROP_AUTOFOCUS, autoRequest))
             state.error = "Kamera odrzuciła zmianę autofocusa";
+#else
+        if (autoRequest == 1)
+        {
+            // V4L2: after a manual focus the camera resumes autofocus only when the
+            // control is toggled off and on again (as when the device is reopened).
+            camera.set(cv::CAP_PROP_AUTOFOCUS, 0);
+            if (!camera.set(cv::CAP_PROP_AUTOFOCUS, 1))
+                state.error = "Kamera odrzuciła zmianę autofocusa";
+        }
+        else if (autoRequest == 0)
+        {
+            // V4L2 only stops the autofocus algorithm and the lens finishes its move.
+            // Writing the current position back holds it at once, like DirectShow,
+            // which switches to manual together with a position.
+            if (!camera.set(cv::CAP_PROP_AUTOFOCUS, 0))
+                state.error = "Kamera odrzuciła zmianę autofocusa";
+            else if (state.rangeKnown)
+            {
+                const double focus = camera.get(cv::CAP_PROP_FOCUS);
+                if (std::isfinite(focus) && focus >= state.minimum && focus <= state.maximum)
+                    camera.set(cv::CAP_PROP_FOCUS, focus);
+            }
+        }
+#endif
 
         if (state.autoSupported)
         {
