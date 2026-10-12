@@ -30,13 +30,13 @@ FtdiSpi::Error FtdiSpi::open(const Config& config)
     if (st != FT_OK)
     {
         Cleanup_libMPSSE();
-        return setError(Error::LibraryInitFailed, ftStatusToString(st));
+        return setError(Error::LibraryInitFailed, ("SPI_GetNumChannels: " + std::string(ftStatusToString(st))).c_str());
     }
 
     if (numChannels <= config_.channelIndex)
     {
         Cleanup_libMPSSE();
-        return setError(Error::NoChannelAvailable, "Requested channel not available");
+        return setError(Error::NoChannelAvailable, ("Requested channel not available (found " + std::to_string(numChannels) + " MPSSE channels)").c_str());
     }
 
     st = SPI_OpenChannel(config_.channelIndex, &handle_);
@@ -44,7 +44,7 @@ FtdiSpi::Error FtdiSpi::open(const Config& config)
     {
         handle_ = nullptr;
         Cleanup_libMPSSE();
-        return setError(Error::OpenFailed, ftStatusToString(st));
+        return setError(Error::OpenFailed, ("SPI_OpenChannel: " + std::string(ftStatusToString(st))).c_str());
     }
 
     ChannelConfig cfg{};
@@ -59,7 +59,7 @@ FtdiSpi::Error FtdiSpi::open(const Config& config)
         SPI_CloseChannel(handle_);
         handle_ = nullptr;
         Cleanup_libMPSSE();
-        return setError(Error::InitFailed, ftStatusToString(st));
+        return setError(Error::InitFailed, ("SPI_InitChannel: " + std::string(ftStatusToString(st))).c_str());
     }
 
     lastErrorText_.clear();

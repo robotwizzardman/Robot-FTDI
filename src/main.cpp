@@ -2295,6 +2295,17 @@ static void drawRootGui(
             : online ? "FTDI: Online###ftdi_status" : "FTDI: Offline###ftdi_status";
         if (ImGui::TabItemButton(label, ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip))
             connection.toggle(status.revision);
+        if (ImGui::IsItemHovered()) {
+            // Reason reported by the FTDI layer (open / connection check), if any.
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+            ImGui::TextUnformatted(disconnected ? u8"FT232H nie jest otwarty."
+                : online ? u8"FT232H otwarty, komunikacja włączona. Kliknij: Offline."
+                : u8"FT232H otwarty, komunikacja wyłączona. Kliknij: Online.");
+            if (!status.error.empty()) ImGui::TextWrapped(u8"Powód: %s", status.error.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
         ImGui::PopStyleColor(2);
 
         const char* espLabels[] = {"ESP_NECK", "ESP_EYE"};
