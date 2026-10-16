@@ -77,17 +77,16 @@ namespace
                 continue;
             }
 
+            // Bez buforow na numer seryjny i opis (jak przyklad EEPROM/read/main.c):
+            // z nimi FT_GetDeviceInfo probuje czytac stringi i zwraca FT_OTHER_ERROR.
+            // Dla FT232H libmpsse sprawdza tylko Type.
             FT_DEVICE type = 0;
             DWORD id = 0;
-            char serial[16] = {};
-            char description[64] = {};
-            const FT_STATUS infoSt = varFunctionPtrLst.p_FT_GetDeviceInfo(handle, &type, &id, serial, description, nullptr);
+            const FT_STATUS infoSt = varFunctionPtrLst.p_FT_GetDeviceInfo(handle, &type, &id, nullptr, nullptr, nullptr);
             if (infoSt == FT_OK)
             {
                 node.Type = type;
                 node.ID = id;
-                std::memcpy(node.SerialNumber, serial, sizeof(node.SerialNumber));
-                std::memcpy(node.Description, description, sizeof(node.Description));
             }
             varFunctionPtrLst.p_FT_Close(handle);
             std::fprintf(stderr, "FTDI: empty list node %u filled, FT_GetDeviceInfo %d, type %u, id 0x%08x\n",
