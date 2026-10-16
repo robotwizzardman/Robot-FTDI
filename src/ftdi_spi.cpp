@@ -52,6 +52,28 @@ extern "C" MpsseFunctionTable varFunctionPtrLst __attribute__((weak));
 namespace
 {
     FT_STATUS (*originalGetDeviceInfoList)(FT_DEVICE_LIST_INFO_NODE*, LPDWORD) = nullptr;
+    FT_STATUS (*originalGetDeviceInfo)(FT_HANDLE, FT_DEVICE*, LPDWORD, PCHAR, PCHAR, LPVOID) = nullptr;
+
+    // libmpsse (Mid_GetFtDeviceType) pyta o typ razem z numerem seryjnym i opisem;
+    // bez czytelnych stringow konczy sie to FT_OTHER_ERROR. Wtedy powtarzamy
+    // zapytanie bez stringow i zwracamy puste stringi.
+    FT_STATUS getDeviceInfoNoStrings(FT_HANDLE handle, FT_DEVICE* type, LPDWORD id, PCHAR serial, PCHAR description, LPVOID dummy)
+    {
+        const FT_STATUS st = originalGetDeviceInfo(handle, type, id, serial, description, dummy);
+        if (st == FT_OK || (serial == nullptr && description == nullptr))
+            return st;
+
+        const FT_STATUS retrySt = originalGetDeviceInfo(handle, type, id, nullptr, nullptr, dummy);
+        if (retrySt == FT_OK)
+        {
+            if (serial != nullptr)
+                serial[0] = '\0';
+            if (description != nullptr)
+                description[0] = '\0';
+        }
+        std::fprintf(stderr, "FTDI: FT_GetDeviceInfo with strings %d, without strings %d\n", (int)st, (int)retrySt);
+        return retrySt;
+    }
 
     FT_STATUS getDeviceInfoListFilled(FT_DEVICE_LIST_INFO_NODE* list, LPDWORD numDevs)
     {
@@ -82,7 +104,7 @@ namespace
             // Dla FT232H libmpsse sprawdza tylko Type.
             FT_DEVICE type = 0;
             DWORD id = 0;
-            const FT_STATUS infoSt = varFunctionPtrLst.p_FT_GetDeviceInfo(handle, &type, &id, nullptr, nullptr, nullptr);
+            const FT_STATUS infoSt = originalGetDeviceInfo(handle, &type, &id, nullptr, nullptr, nullptr);
             if (infoSt == FT_OK)
             {
                 node.Type = type;
@@ -105,13 +127,16 @@ static void patchMpsseDeviceList()
     }
     if (varFunctionPtrLst.p_FT_GetDeviceInfoList != &getDeviceInfoListFilled)
         originalGetDeviceInfoList = varFunctionPtrLst.p_FT_GetDeviceInfoList;
-    if (originalGetDeviceInfoList == nullptr || varFunctionPtrLst.p_FT_Open == nullptr ||
-        varFunctionPtrLst.p_FT_Close == nullptr || varFunctionPtrLst.p_FT_GetDeviceInfo == nullptr)
+    if (varFunctionPtrLst.p_FT_GetDeviceInfo != &getDeviceInfoNoStrings)
+        originalGetDeviceInfo = varFunctionPtrLst.p_FT_GetDeviceInfo;
+    if (originalGetDeviceInfoList == nullptr || originalGetDeviceInfo == nullptr ||
+        varFunctionPtrLst.p_FT_Open == nullptr || varFunctionPtrLst.p_FT_Close == nullptr)
     {
         std::fprintf(stderr, "FTDI: libmpsse function table incomplete, patch skipped\n");
         return;
     }
     varFunctionPtrLst.p_FT_GetDeviceInfoList = &getDeviceInfoListFilled;
+    varFunctionPtrLst.p_FT_GetDeviceInfo = &getDeviceInfoNoStrings;
 }
 #endif
 
