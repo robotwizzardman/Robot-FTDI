@@ -225,9 +225,13 @@ endif
 # Compiler flags
 # ============================================================
 
+# -MMD -MP: the compiler writes build/*.d with the headers each object uses,
+# so a change in include/*.hpp rebuilds the objects that include it.
 CFLAGS := \
 	-Wall \
 	-Wextra \
+	-MMD \
+	-MP \
 	$(INCLUDES)
 
 CXXFLAGS := \
@@ -273,6 +277,11 @@ OBJ := \
 	$(OBJ_C) \
 	$(OBJ_CPP) \
 	$(IMGUI_OBJ)
+
+# Header dependencies written by -MMD (missing before the first build).
+# They contain rules, so the default goal is set explicitly.
+.DEFAULT_GOAL := all
+-include $(OBJ:.o=.d)
 
 
 # ============================================================

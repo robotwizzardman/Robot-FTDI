@@ -108,7 +108,7 @@ public:
     }
     void releaseBoard(int m,const char* message) {
         boardInit[m]=false;initialized=boardInit[0] || boardInit[1];
-        for(int a=m*8;a<m*8+8;++a) zeroPending[a]=false;
+        for(int a=m*8;a<m*8+8;++a) {zeroPending[a]=false;target[a]=command[a];} // no move left for this board
         if(usesBoard(m)) {
             mode=Mode::Idle;view.procedure=false;view.jogging=false;view.message=message;
         }
@@ -211,6 +211,10 @@ public:
         }
         if(!complete) return;
         lastRaw=raw;lastRawValid=valid;
+        // The scheduler starts from the stored positions, not from 0.
+        for(int m=0;m<2;++m) if(valid[m])
+            for(int a=m*8;a<m*8+6;++a) if(esp_safety::active(a))
+                command[a]=target[a]=origin[a]=view.position[a]=positionTransform(a,raw[a]);
         if(valid[0] || valid[1]) view.message="Wczytano pozycje z positions.csv (przywrocenie po synchronizacji)";
     }
     void savePositions() {
@@ -341,6 +345,8 @@ public:
         // Offset changes the destination, never the already scheduled output.
         for(int a=0;a<16;++a) if(esp_safety::active(a)) next[a]+=view.offset[a];
         for(double v:next) if(!std::isfinite(v)) {view.message="Niepoprawny wynik IK";return false;}
+        // A board that is not initialized keeps its position (moves start after its first reply).
+        for(int a=0;a<16;++a) if(!boardInit[a/8]) next[a]=command[a];
         target=next; used.fill(true); used[6]=used[7]=false;
         servos[0]=float(pose.servo_lip_left_up); servos[1]=float(pose.servo_lip_left_down);
         servos[2]=float(pose.servo_corner_left_a); servos[3]=float(pose.servo_corner_left_b);
@@ -463,6 +469,8 @@ public:
                 }
             }
         }
+        // A board that is not ready holds its last command; it does not follow the scheduler.
+        for(int m=0;m<2;++m) if(!ready[m]) for(int a=m*8;a<m*8+8;++a) values[a]=command[a];
         // Pending ZERO: hold zero PWM until the ESP acknowledged it and the reading shows the value.
         for(int a=0;a<16;++a) if(zeroPending[a]) {jogMask[a]=true;values[a]=0;}
         // First frame of a board: zero PWM; encoder positions restored with ZERO when known.
@@ -551,7 +559,7 @@ public:
         }
         view.connected=true;
         if(configChanged) save();
-        // Axes of a board that is not ready keep following the scheduler (values).
+        // Axes of a board that is not ready keep their command (values above).
         for(int a=0;a<16;++a)
             command[a]=(zeroMask[a] || pendingAtStart[a] || zeroPending[a])?zeroCommand[a]:(jogMask[a]?measuredCommand(a):values[a]);
         bool resumeMove=false;
@@ -559,11 +567,8 @@ public:
         for(int a=0;a<16;++a)
             resumeMove |= pendingAtStart[a] && !zeroPending[a] && used[a] && std::abs(target[a]-command[a])>1e-6;
         for(int m=0;m<2;++m) if(init[m] && ready[m] && replyOk[m]) {
-            // Start from the measured positions; a pending move continues from there.
-            for(int a=m*8;a<m*8+8;++a) {
-                command[a]=origin[a]=measuredCommand(a);
-                resumeMove |= used[a] && std::abs(target[a]-command[a])>1e-6;
-            }
+            // Start from the measured positions and stay there: connecting never starts a move.
+            for(int a=m*8;a<m*8+8;++a) command[a]=origin[a]=target[a]=measuredCommand(a);
             boardInit[m]=true;initialized=true;
         }
         if(waitingZero) {
