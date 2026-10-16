@@ -6,6 +6,74 @@
 #include <thread>
 
 
+#ifdef __linux__
+// ---------------------------------------------------------------------------
+// Linux: FT232H z nieczytelnymi stringami USB
+// ---------------------------------------------------------------------------
+// Niektore plytki FT232H nie oddaja deskryptorow stringow USB. libftd2xx zwraca
+// wtedy w FT_GetDeviceInfoList pusty wezel (Type 0, ID 0, bez opisu), wiec
+// libmpsse (Mid_CheckMPSSEAvailable) liczy 0 kanalow. FT_Open(index) i
+// FT_GetDeviceInfo dzialaja na tym ukladzie normalnie.
+// Bez zmian w zrodlach libmpsse: podmieniamy w jej tablicy funkcji
+// (varFunctionPtrLst, ftdi_infra.h) wskaznik FT_GetDeviceInfoList na wrapper,
+// ktory uzupelnia puste wezly przez FT_Open/FT_GetDeviceInfo/FT_Close.
+
+namespace
+{
+    // Poczatek InfraFunctionPtrLst z libmpsse_linux/source/ftdi_infra.h
+    // (kolejnosc pol musi sie zgadzac).
+    struct MpsseFunctionTablePrefix
+    {
+        void* p_FT_GetLibraryVersion;
+        void* p_FT_GetNumChannel;
+        FT_STATUS (*p_FT_GetDeviceInfoList)(FT_DEVICE_LIST_INFO_NODE*, LPDWORD);
+    };
+
+    FT_STATUS getDeviceInfoListFilled(FT_DEVICE_LIST_INFO_NODE* list, LPDWORD numDevs)
+    {
+        const FT_STATUS st = FT_GetDeviceInfoList(list, numDevs);
+        if (st != FT_OK || list == nullptr || numDevs == nullptr)
+            return st;
+
+        for (DWORD i = 0; i < *numDevs; ++i)
+        {
+            FT_DEVICE_LIST_INFO_NODE& node = list[i];
+            const bool empty = node.Type == 0 && node.ID == 0 && node.Description[0] == '\0';
+            const bool opened = (node.Flags & FT_FLAGS_OPENED) != 0;
+            if (!empty || opened)
+                continue;
+
+            FT_HANDLE handle = nullptr;
+            if (FT_Open(static_cast<int>(i), &handle) != FT_OK)
+                continue;
+
+            FT_DEVICE type = 0;
+            DWORD id = 0;
+            char serial[16] = {};
+            char description[64] = {};
+            if (FT_GetDeviceInfo(handle, &type, &id, serial, description, nullptr) == FT_OK)
+            {
+                node.Type = type;
+                node.ID = id;
+                std::memcpy(node.SerialNumber, serial, sizeof(node.SerialNumber));
+                std::memcpy(node.Description, description, sizeof(node.Description));
+            }
+            FT_Close(handle);
+        }
+        return st;
+    }
+}
+
+extern "C" MpsseFunctionTablePrefix varFunctionPtrLst __attribute__((weak));
+
+static void patchMpsseDeviceList()
+{
+    if (&varFunctionPtrLst != nullptr)
+        varFunctionPtrLst.p_FT_GetDeviceInfoList = &getDeviceInfoListFilled;
+}
+#endif
+
+
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -24,6 +92,9 @@ FtdiSpi::Error FtdiSpi::open(const Config& config)
     config_ = config;
 
     Init_libMPSSE();
+#ifdef __linux__
+    patchMpsseDeviceList();
+#endif
 
     DWORD numChannels = 0;
     FT_STATUS st = SPI_GetNumChannels(&numChannels);
