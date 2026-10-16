@@ -1,5 +1,6 @@
 #include "ftdi_spi.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <chrono>
@@ -20,56 +21,98 @@
 
 namespace
 {
-    // Poczatek InfraFunctionPtrLst z libmpsse_linux/source/ftdi_infra.h
+    // InfraFunctionPtrLst z libmpsse_linux/source/ftdi_infra.h
     // (kolejnosc pol musi sie zgadzac).
-    struct MpsseFunctionTablePrefix
+    // libmpsse laduje wlasna kopie libftd2xx przez dlopen, dlatego wrapper
+    // wola tylko funkcje z tej tablicy (ta sama instancja co lista libmpsse).
+    struct MpsseFunctionTable
     {
         void* p_FT_GetLibraryVersion;
         void* p_FT_GetNumChannel;
         FT_STATUS (*p_FT_GetDeviceInfoList)(FT_DEVICE_LIST_INFO_NODE*, LPDWORD);
+        FT_STATUS (*p_FT_Open)(int, FT_HANDLE*);
+        FT_STATUS (*p_FT_Close)(FT_HANDLE);
+        void* p_FT_ResetDevice;
+        void* p_FT_Purge;
+        void* p_FT_SetUSBParameters;
+        void* p_FT_SetChars;
+        void* p_FT_SetTimeouts;
+        void* p_FT_SetLatencyTimer;
+        void* p_FT_GetLatencyTimer;
+        void* p_FT_SetBitmode;
+        void* p_FT_GetQueueStatus;
+        void* p_FT_Read;
+        void* p_FT_Write;
+        FT_STATUS (*p_FT_GetDeviceInfo)(FT_HANDLE, FT_DEVICE*, LPDWORD, PCHAR, PCHAR, LPVOID);
     };
+}
+
+extern "C" MpsseFunctionTable varFunctionPtrLst __attribute__((weak));
+
+namespace
+{
+    FT_STATUS (*originalGetDeviceInfoList)(FT_DEVICE_LIST_INFO_NODE*, LPDWORD) = nullptr;
 
     FT_STATUS getDeviceInfoListFilled(FT_DEVICE_LIST_INFO_NODE* list, LPDWORD numDevs)
     {
-        const FT_STATUS st = FT_GetDeviceInfoList(list, numDevs);
+        const FT_STATUS st = originalGetDeviceInfoList(list, numDevs);
         if (st != FT_OK || list == nullptr || numDevs == nullptr)
             return st;
 
         for (DWORD i = 0; i < *numDevs; ++i)
         {
             FT_DEVICE_LIST_INFO_NODE& node = list[i];
+            std::fprintf(stderr, "FTDI: list node %u: flags 0x%x, type %u, id 0x%08x, desc \"%s\"\n",
+                         (unsigned)i, (unsigned)node.Flags, (unsigned)node.Type, (unsigned)node.ID, node.Description);
             const bool empty = node.Type == 0 && node.ID == 0 && node.Description[0] == '\0';
             const bool opened = (node.Flags & FT_FLAGS_OPENED) != 0;
             if (!empty || opened)
                 continue;
 
             FT_HANDLE handle = nullptr;
-            if (FT_Open(static_cast<int>(i), &handle) != FT_OK)
+            const FT_STATUS openSt = varFunctionPtrLst.p_FT_Open(static_cast<int>(i), &handle);
+            if (openSt != FT_OK)
+            {
+                std::fprintf(stderr, "FTDI: empty list node %u, FT_Open failed (%d)\n", (unsigned)i, (int)openSt);
                 continue;
+            }
 
             FT_DEVICE type = 0;
             DWORD id = 0;
             char serial[16] = {};
             char description[64] = {};
-            if (FT_GetDeviceInfo(handle, &type, &id, serial, description, nullptr) == FT_OK)
+            const FT_STATUS infoSt = varFunctionPtrLst.p_FT_GetDeviceInfo(handle, &type, &id, serial, description, nullptr);
+            if (infoSt == FT_OK)
             {
                 node.Type = type;
                 node.ID = id;
                 std::memcpy(node.SerialNumber, serial, sizeof(node.SerialNumber));
                 std::memcpy(node.Description, description, sizeof(node.Description));
             }
-            FT_Close(handle);
+            varFunctionPtrLst.p_FT_Close(handle);
+            std::fprintf(stderr, "FTDI: empty list node %u filled, FT_GetDeviceInfo %d, type %u, id 0x%08x\n",
+                         (unsigned)i, (int)infoSt, (unsigned)type, (unsigned)id);
         }
         return st;
     }
 }
 
-extern "C" MpsseFunctionTablePrefix varFunctionPtrLst __attribute__((weak));
-
 static void patchMpsseDeviceList()
 {
-    if (&varFunctionPtrLst != nullptr)
-        varFunctionPtrLst.p_FT_GetDeviceInfoList = &getDeviceInfoListFilled;
+    if (&varFunctionPtrLst == nullptr)
+    {
+        std::fprintf(stderr, "FTDI: libmpsse varFunctionPtrLst not found, patch skipped\n");
+        return;
+    }
+    if (varFunctionPtrLst.p_FT_GetDeviceInfoList != &getDeviceInfoListFilled)
+        originalGetDeviceInfoList = varFunctionPtrLst.p_FT_GetDeviceInfoList;
+    if (originalGetDeviceInfoList == nullptr || varFunctionPtrLst.p_FT_Open == nullptr ||
+        varFunctionPtrLst.p_FT_Close == nullptr || varFunctionPtrLst.p_FT_GetDeviceInfo == nullptr)
+    {
+        std::fprintf(stderr, "FTDI: libmpsse function table incomplete, patch skipped\n");
+        return;
+    }
+    varFunctionPtrLst.p_FT_GetDeviceInfoList = &getDeviceInfoListFilled;
 }
 #endif
 
