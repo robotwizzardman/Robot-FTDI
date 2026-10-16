@@ -506,6 +506,19 @@ clean:
 	@cmake -E rm -rf build
 	@cmake -E rm -f robot_ftdi
 	@cmake -E rm -f robot_ftdi.exe
+
+
+# ============================================================
+# Linux: regula udev dla FT232H (jednorazowo, wymaga sudo)
+# ============================================================
+
+.PHONY: udev
+
+udev:
+	sudo install -m 644 tools/linux/99-robot-ft232h.rules /etc/udev/rules.d/99-robot-ft232h.rules
+	sudo udevadm control --reload-rules
+	@echo "Regula zainstalowana. Odlacz i podlacz FT232H."
+
 #stary makefile, zostawiam na wszelki wypadek
 
 # CC := gcc
