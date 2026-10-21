@@ -354,8 +354,9 @@ inline void mouth_ik(RobotState& state)
     constexpr double L2 = mouth_geometry::coupler;
     constexpr double D  = mouth_geometry::half_spacing;
 
-    state.servo_lip_left_up    = std::clamp(state.lip_left_up, -LIP_LIMIT, LIP_LIMIT);
-    state.servo_lip_left_down  = std::clamp(state.lip_left_down, -LIP_LIMIT, LIP_LIMIT);
+    // Left lips: up/down is reversed on the robot.
+    state.servo_lip_left_up    = -std::clamp(state.lip_left_up, -LIP_LIMIT, LIP_LIMIT);
+    state.servo_lip_left_down  = -std::clamp(state.lip_left_down, -LIP_LIMIT, LIP_LIMIT);
     state.servo_lip_right_up   = std::clamp(state.lip_right_up, -LIP_LIMIT, LIP_LIMIT);
     state.servo_lip_right_down = std::clamp(state.lip_right_down, -LIP_LIMIT, LIP_LIMIT);
 
@@ -396,7 +397,8 @@ inline void mouth_ik(RobotState& state)
 
     solve_corner(state.corner_left.x,   state.corner_left.y,
                  state.servo_corner_left_a,  state.servo_corner_left_b);
-    solve_corner(-state.corner_right.x, state.corner_right.y,
+    // Right corner: up/down is reversed on the robot (geometry is symmetric in y).
+    solve_corner(-state.corner_right.x, -state.corner_right.y,
                  state.servo_corner_right_a, state.servo_corner_right_b);
 }
 
