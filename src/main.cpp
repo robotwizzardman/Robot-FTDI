@@ -2340,12 +2340,20 @@ static void drawRootGui(
                     : fault ? u8"Błędy ESP / PC:" : !esp.synchronized ? u8"Oczekiwanie na synchronizację ESP."
                     : warning ? u8"Działa, ostrzeżenia (odrzucone ramki w ostatniej sekundzie):"
                     : u8"Komunikacja poprawna, brak błędów.");
-                if (available) for (int bit = 0; bit < 7; ++bit)
+                // Errors reported by the ESP stay listed after it stopped responding.
+                if (online && esp.errors && !available) ImGui::TextUnformatted(u8"Błędy zgłoszone przez ESP przed utratą odpowiedzi:");
+                if (online) for (int bit = 0; bit < 7; ++bit)
                     if (esp.errors & (1u << bit)) ImGui::BulletText("%s", espErrors[bit]);
                 if (available && (esp.warnings & 0x01)) ImGui::BulletText(u8"ESP odrzuciło ramkę PC: złe CRC");
                 if (available && (esp.warnings & 0x02)) ImGui::BulletText(u8"ESP odrzuciło ramkę PC: zła para żądań");
                 if (available && esp.replyRejected) ImGui::BulletText(u8"PC odrzuciło odpowiedź ESP: złe CRC / para statusu");
                 if(!esp.localError.empty()) ImGui::TextWrapped("PC: %s",esp.localError.c_str());
+                if(online) {
+                    if(esp.lastValidReply==std::chrono::steady_clock::time_point{})
+                        ImGui::TextUnformatted(u8"Ostatnia poprawna odpowiedź: brak od resetu");
+                    else ImGui::Text(u8"Ostatnia poprawna odpowiedź: %.1f s temu",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now()-esp.lastValidReply).count());
+                }
                 if(online && esp.replySeen) {
                     const auto& b=esp.rawStatus;
                     ImGui::Text("RX status HEX: %02X %02X %02X %02X %02X %02X %02X %02X",
@@ -2371,6 +2379,7 @@ static void drawRootGui(
         ImGui::PopStyleVar();
 
         const auto calibrationStatus = connection.calibration();
+        const auto imuInfo = connection.imuInfo();
         const char* imuLabels[] = {"IMU base", "IMU neck", "IMU head"};
         for (int i = 0; i < 3; ++i) {
             const int value = calibrationStatus.imu[i];
@@ -2380,6 +2389,35 @@ static void drawRootGui(
             ImGui::PushStyleColor(ImGuiCol_TabHovered, imuColor);
             ImGui::TabItemButton(imuLabels[i], ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip);
             ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered()) {
+                const auto& info = imuInfo[i];
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+                ImGui::TextUnformatted(!online ? "FTDI Offline / disconnected."
+                    : value == 2 ? u8"Magnetometr zmienia dane."
+                    : value == 1 ? u8"Magnetometr nie zmienia danych albo błąd odczytu."
+                    : u8"Nieskonfigurowane.");
+                if (online) {
+                    ImGui::TextUnformatted(info.configured
+                        ? u8"Konfiguracja wysłana (bez odczytu zwrotnego - nie potwierdza obecności IMU)."
+                        : u8"Konfiguracja nie wysłana.");
+                    ImGui::Text(u8"Odczyty od Online: %d, ostatni odczyt SPI: %s", info.samples, info.read ? "OK" : u8"błąd");
+                    auto vector = [](const char* name, const std::array<std::int32_t, 3>& v, bool changing) {
+                        ImGui::Text(u8"%s: %6d %6d %6d  %s", name, int(v[0]), int(v[1]), int(v[2]),
+                            changing ? u8"(zmienia się)" : u8"(bez zmian)");
+                    };
+                    vector("Akcelerometr", info.accel, info.accelChanging);
+                    vector(u8"Żyroskop    ", info.gyro, info.gyroChanging);
+                    vector("Magnetometr ", info.mag, info.magChanging);
+                    ImGui::Text(u8"Magnetometr bez zmian od: %.0f ms", info.magUnchangedMs);
+                    if (info.reinitCount == 0) ImGui::TextUnformatted(u8"Rekonfiguracje po utracie zasilania: 0");
+                    else ImGui::Text(u8"Rekonfiguracje po utracie zasilania: %d, ostatnia %.1f s temu", info.reinitCount,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - info.lastReinit).count());
+                    if (!info.error.empty()) ImGui::TextWrapped(u8"Błąd: %s", info.error.c_str());
+                }
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
         }
 
         if (ImGui::BeginTabItem("Oczy"))

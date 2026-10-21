@@ -59,6 +59,7 @@ public:
         std::uint8_t warnings=0;    // transient warnings reported by the ESP (rejected PC frames)
         bool replyRejected=false;   // the PC rejected a reply of this ESP within the last second
         int indexLogCount=0;
+        std::chrono::steady_clock::time_point lastValidReply{}; // empty: none since the last reset
         EspExchange exchange{};
     };
     void requestEspReset(int i) {
@@ -95,6 +96,19 @@ public:
             return any;
         }
     };
+    // Last reading of one IMU, for the GUI tooltip. Raw counts in robot axes.
+    struct ImuInfo {
+        bool configured = false;  // configuration writes sent (no readback)
+        bool read = false;        // last SPI read succeeded
+        int samples = 0;          // readings since Online
+        std::array<std::int32_t, 3> accel{}, gyro{}, mag{};
+        bool accelChanging = false, gyroChanging = false, magChanging = false; // vs. previous reading
+        double magUnchangedMs = 0;
+        std::string error;        // configuration / read / orientation
+        int reinitCount = 0;      // reconfigurations after a power loss (contactors off)
+        std::chrono::steady_clock::time_point lastReinit{};
+    };
+    std::array<ImuInfo, 3> imuInfo() { std::lock_guard<std::mutex> lock(mutex_); return imuInfo_; }
     struct JointMeasurement {
         glm::dvec3 degrees{0.0};
         bool calibrated = false;
@@ -199,7 +213,7 @@ public:
         pendingEspReset_={};
         for(auto& esp:status_.esp) {esp.responding=false;esp.synchronized=false;}
         ++status_.revision;
-        if (status_.state != State::Online) { calibration_.recording = false; calibration_.imu = {}; }
+        if (status_.state != State::Online) { calibration_.recording = false; calibration_.imu = {}; imuInfo_ = {}; }
     }
 
 private:
@@ -229,7 +243,7 @@ private:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         status_.state = state;
-        if (state != State::Online) { calibration_.imu = {}; calibration_.recording = false; }
+        if (state != State::Online) { calibration_.imu = {}; calibration_.recording = false; imuInfo_ = {}; }
         status_.error = error;
         ++status_.revision;
     }
@@ -278,6 +292,13 @@ private:
         auto next = Clock::now(), nextProbe = next, nextPlot = next + 2s;
         std::uint64_t onlineRevision = 0;
         std::array<Clock::time_point, 3> lastSample{}, lastMagChange{};
+        // IMU power comes through the contactors: every ESP reset / stop switches it off and
+        // the IMU loses its configuration (accel and gyro read exactly 0). It is reconfigured
+        // once both ESPs are ready again, one IMU per cycle (a configuration blocks ~225 ms).
+        std::array<int, 3> zeroReads{};
+        std::array<Clock::time_point, 3> nextReinit{};
+        std::array<Clock::duration, 3> reinitDelay{};
+        Clock::time_point espReadySince{};
         while (!wait(0ms)) {
             const bool collect = diagnosticsEnabled_.load();
             if (collect != diagnosticsActive) {
@@ -381,9 +402,10 @@ private:
                     closeFiles(); configured = {}; previousValid = {}; attempts = 0;
                     for (auto& filter : filters_) filter.reset();
                     for (auto& filter : magneticFilters_) filter.reset();
-                    { std::lock_guard<std::mutex> lock(mutex_); orientationValid_ = {};
+                    { std::lock_guard<std::mutex> lock(mutex_); orientationValid_ = {}; imuInfo_ = {};
                       orientationError_.fill("oczekiwanie na pomiar po konfiguracji"); }
                     lastSample.fill(Clock::now()); lastMagChange.fill(Clock::now());
+                    zeroReads = {}; nextReinit = {}; reinitDelay.fill(2s); espReadySince = {};
                     for (int i = 0; i < 3; ++i) {
                         const auto current = snapshot();
                         if (current.state != State::Online || current.revision != status.revision || wait(0ms)) break;
@@ -391,6 +413,7 @@ private:
                         std::lock_guard<std::mutex> lock(mutex_);
                         if (status_.revision == status.revision) calibration_.imu[i] = configured[i] ? 1 : 0;
                         if (!configured[i]) orientationError_[i] = std::string("blad konfiguracji: ") + spi.lastErrorText();
+                        imuInfo_[i].configured = configured[i]; imuInfo_[i].error = orientationError_[i];
                     }
                     motion_.beginEsp();
                     onlineRevision = status.revision; wasOnline = true; next = Clock::now();
@@ -412,6 +435,7 @@ private:
                 }
                 std::array<magnetometer::Point, 3> points{};
                 std::array<bool, 3> valid{};
+                std::array<bool, 3> recordable{}; // sample good enough for the mag_*.csv recording
                 ++attempts;
                 for (int i = 0; i < 3; ++i) {
                     const auto current = snapshot();
@@ -427,6 +451,9 @@ private:
                     if (motionResult == FtdiSpi::Error::Ok) {
                         modules[i]->gyro_xyz = decodeImuVector(*modules[i], motion);
                         modules[i]->accel_xyz = decodeImuVector(*modules[i], motion + 6);
+                        const std::array<std::int32_t, 3> zero{};
+                        if (modules[i]->accel_xyz == zero && modules[i]->gyro_xyz == zero) ++zeroReads[i];
+                        else { zeroReads[i] = 0; reinitDelay[i] = 2s; }
                     }
 #ifdef MAGNETOMETER_ENABLE
                     if (valid[i]) modules[i]->mag_xyz = raw;
@@ -509,8 +536,23 @@ private:
                           calibration_.magneticNorm[i] = magneticNorm;
                           calibration_.magneticNormValid[i] = magneticNormValid;
                           if (orientationOk) orientation_[i] = filters_[i].quaternion();
+                          auto& info = imuInfo_[i];
+                          info.read = valid[i];
+                          if (motionResult == FtdiSpi::Error::Ok) {
+                              info.accelChanging = info.samples > 0 && modules[i]->accel_xyz != info.accel;
+                              info.gyroChanging = info.samples > 0 && modules[i]->gyro_xyz != info.gyro;
+                              info.accel = modules[i]->accel_xyz; info.gyro = modules[i]->gyro_xyz;
+                          }
+                          if (valid[i]) { info.magChanging = info.samples > 0 && raw != info.mag; info.mag = raw; }
+                          info.magUnchangedMs = std::chrono::duration<double, std::milli>(sampleTime - lastMagChange[i]).count();
+                          info.error = orientationError;
+                          ++info.samples;
                       }
                     }
+                    // Recording: SPI read OK, IMU powered and configured (accel / gyro not exactly 0),
+                    // magnetometer not exactly 0 and changed since the previous reading (no duplicates).
+                    recordable[i] = valid[i] && motionResult == FtdiSpi::Error::Ok && zeroReads[i] == 0
+                        && raw != std::array<std::int32_t, 3>{} && previousValid[i] && raw != previous[i];
                     previous[i] = raw; previousValid[i] = valid[i];
                 }
                 if(snapshot().state!=State::Online || snapshot().revision!=onlineRevision) continue;
@@ -530,6 +572,7 @@ private:
                         status_.esp[i].replySeen=link.replySeen;status_.esp[i].rawStatus=link.rawStatus;
                         status_.esp[i].indexLog=link.indexLog;status_.esp[i].indexLogCount=link.indexLogCount;
                         status_.esp[i].warnings=link.espWarnings;status_.esp[i].replyRejected=link.rejectedRecently();
+                        status_.esp[i].lastValidReply=link.lastValidReply;
                         status_.esp[i].exchange=(i==0?hardwareState.esp1_neck:hardwareState.esp2_eye).exchange;
                     }
                 }
@@ -538,12 +581,37 @@ private:
                     closeFiles();debug.flush();spi.close();wasOnline=wasRecording=false;
                     continue;
                 }
+                // IMU reconfiguration after a power loss: contactors are in series, so power is
+                // back only when both ESPs are ready; 500 ms for the converter and IMU start-up.
+                {
+                    const auto now = Clock::now();
+                    const bool espReady = motion_.espLinks[0].ready() && motion_.espLinks[1].ready();
+                    if (!espReady) espReadySince = {};
+                    else if (espReadySince == Clock::time_point{}) espReadySince = now;
+                    if (espReady && now - espReadySince >= 500ms) {
+                        for (int i = 0; i < 3; ++i) {
+                            if (!configured[i] || zeroReads[i] < 5 || now < nextReinit[i]) continue;
+                            const bool ok = spi.imuInitSensorHub(*modules[i]) == FtdiSpi::Error::Ok;
+                            const auto done = Clock::now();
+                            zeroReads[i] = 0;
+                            nextReinit[i] = done + reinitDelay[i];
+                            reinitDelay[i] = std::min<Clock::duration>(reinitDelay[i] * 2, 30s); // IMU absent: back off
+                            filters_[i].reset(); magneticFilters_[i].reset();
+                            previousValid[i] = false; lastMagChange[i] = done; lastSample[i] = done;
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            ++imuInfo_[i].reinitCount; imuInfo_[i].lastReinit = done;
+                            if (!ok) orientationError_[i] = std::string("blad rekonfiguracji: ") + spi.lastErrorText();
+                            break; // one IMU per cycle
+                        }
+                    }
+                }
                 control = calibration();
                 if (control.recording) {
                     if (!wasRecording) overwrite = control.full;
                     wasRecording = true;
                     bool allValid = true;
-                    for (int i = 0; i < 3; ++i) if (control.selected[i] && (overwrite || data_[i].plot.count < magnetometer::capacity)) allValid &= valid[i];
+                    // A cycle is recorded only when every selected IMU has a good sample (keeps the files in step).
+                    for (int i = 0; i < 3; ++i) if (control.selected[i] && (overwrite || data_[i].plot.count < magnetometer::capacity)) allValid &= recordable[i];
                     if (allValid) {
                         bool ok = true;
                         for (int i = 0; i < 3; ++i) if (control.selected[i] && (overwrite || data_[i].plot.count < magnetometer::capacity)) {
@@ -604,6 +672,7 @@ private:
     std::array<bool, 3> orientationValid_{};
     std::array<std::string, 3> orientationError_{{"oczekiwanie na odczyt", "oczekiwanie na odczyt", "oczekiwanie na odczyt"}};
     std::array<std::chrono::steady_clock::time_point, 3> orientationTime_{};
+    std::array<ImuInfo, 3> imuInfo_{};
     bool fitRequested_ = false;
     std::array<bool, 3> fitSelection_{};
     Calibration calibration_;
