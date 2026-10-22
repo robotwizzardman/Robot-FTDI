@@ -64,7 +64,9 @@ struct EspRx
     std::array<std::uint8_t, FLAGS_COUNT> flags{};
     std::array<float, ENCODER_COUNT> encoder{};
     std::array<float, ANALOG_COUNT> analog{};
-    std::array<std::uint8_t, 48> padding{};
+    std::uint8_t reset_reason = 0;            // byte 40: esp_reset_reason() of the current ESP start
+    std::uint8_t unexpected_reset_reason = 0; // byte 41: last start not caused by RESET from the PC
+    std::array<std::uint8_t, 46> padding{};
     uint8_t*       data()       { return reinterpret_cast<uint8_t*>(this); }
     const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(this); }
     static constexpr size_t size() { return sizeof(EspRx); }
@@ -82,7 +84,7 @@ static_assert(offsetof(EspTx, requests) == 5);
 static_assert(offsetof(EspTx, requests_check) == 6 && offsetof(EspTx, sequence) == 7);
 static_assert(offsetof(EspTx, servo) == 8 && offsetof(EspTx, motor) == 40 && offsetof(EspTx, led) == 72);
 static_assert(offsetof(EspRx, flags) == 0 && offsetof(EspRx, encoder) == 8);
-static_assert(offsetof(EspRx, analog) == 32 && offsetof(EspRx, padding) == 40);
+static_assert(offsetof(EspRx, analog) == 32 && offsetof(EspRx, reset_reason) == 40 && offsetof(EspRx, padding) == 42);
 
 // CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF). Identical copy in the ESP firmware (spi_init.cpp).
 inline std::uint16_t crc16Update(std::uint16_t crc, const std::uint8_t* data, std::size_t len)
@@ -103,7 +105,7 @@ inline std::uint16_t espTxCrc(const EspTx& tx)
     return crc;
 }
 // ESP -> PC: status pair and index (bytes 0-2), ZERO acknowledgment and warning pair
-// (bytes 5-7), encoders and analog angles (bytes 8-39). The CRC itself is in flags[3..4],
+// (bytes 5-7), encoders, analog angles and reset reasons (bytes 8-41). The CRC itself is in flags[3..4],
 // low byte first.
 inline bool espRxCrcValid(const EspRx& rx)
 {

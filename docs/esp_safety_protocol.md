@@ -18,7 +18,10 @@ ESP po nieoczekiwanym restarcie (FF) dostaje biegnacy indeks PC i wie, ze nie by
 swiadomy reset. Swiadomy reset: PC wysyla RESET i wraca do FF.
 flags_out[3..4]: CRC-16 odpowiedzi; flags_out[5]: potwierdzenie ZERO (maska osi);
 flags_out[6]: ostrzezenia chwilowe ESP (bit 0: odrzucona ramka PC ze zlym CRC,
-bit 1: ze zla para zadan), flags_out[7] = flags_out[6] XOR 0x7f. Padding nieuzywany.
+bit 1: ze zla para zadan), flags_out[7] = flags_out[6] XOR 0x7f.
+Bajt 40: przyczyna biezacego startu ESP (esp_reset_reason_t). Bajt 41: przyczyna ostatniego
+startu, ktory nie byl RESET z PC (pamiec RTC_NOINIT, kasowana dopiero utrata zasilania).
+CRC odpowiedzi obejmuje bajty 0-2, 5-7 i 8-41. Bajty 42-87 (padding) nieuzywane.
 
 Bledy chwilowe i zatrzasniete: ramka ze zlym CRC lub zla para (w obie strony)
 jest odrzucana w calosci i zglaszana jako ostrzezenie (kontrolka zolta przez 1 s).

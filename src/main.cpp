@@ -2348,6 +2348,17 @@ static void drawRootGui(
                 if (available && (esp.warnings & 0x02)) ImGui::BulletText(u8"ESP odrzuciło ramkę PC: zła para żądań");
                 if (available && esp.replyRejected) ImGui::BulletText(u8"PC odrzuciło odpowiedź ESP: złe CRC / para statusu");
                 if(!esp.localError.empty()) ImGui::TextWrapped("PC: %s",esp.localError.c_str());
+                if(online && esp.resetReasonKnown) {
+                    // esp_reset_reason_t (ESP-IDF 3.3)
+                    auto reasonText=[](unsigned r) -> const char* {
+                        static const char* texts[]={u8"nieznany",u8"włączenie zasilania",u8"pin EN (reset zewnętrzny)",
+                            u8"reset programowy",u8"wyjątek (panic)",u8"watchdog przerwań",u8"watchdog zadań",
+                            u8"inny watchdog",u8"wybudzenie z deep sleep",u8"brownout (spadek napięcia)",u8"SDIO"};
+                        return r<sizeof(texts)/sizeof(texts[0])?texts[r]:u8"nieznany kod";
+                    };
+                    ImGui::Text(u8"Start ESP: %s",esp.resetReason==3?u8"RESET z PC / reset programowy":reasonText(esp.resetReason));
+                    ImGui::Text(u8"Ostatni restart nie z PC: %s (%u)",reasonText(esp.unexpectedResetReason),unsigned(esp.unexpectedResetReason));
+                }
                 if(online) {
                     if(esp.lastValidReply==std::chrono::steady_clock::time_point{})
                         ImGui::TextUnformatted(u8"Ostatnia poprawna odpowiedź: brak od resetu");

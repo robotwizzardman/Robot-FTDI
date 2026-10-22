@@ -60,6 +60,8 @@ public:
         bool replyRejected=false;   // the PC rejected a reply of this ESP within the last second
         int indexLogCount=0;
         std::chrono::steady_clock::time_point lastValidReply{}; // empty: none since the last reset
+        bool resetReasonKnown=false;
+        std::uint8_t resetReason=0, unexpectedResetReason=0; // esp_reset_reason_t values
         EspExchange exchange{};
     };
     void requestEspReset(int i) {
@@ -573,6 +575,8 @@ private:
                         status_.esp[i].indexLog=link.indexLog;status_.esp[i].indexLogCount=link.indexLogCount;
                         status_.esp[i].warnings=link.espWarnings;status_.esp[i].replyRejected=link.rejectedRecently();
                         status_.esp[i].lastValidReply=link.lastValidReply;
+                        status_.esp[i].resetReasonKnown=link.resetReasonKnown;
+                        status_.esp[i].resetReason=link.resetReason;status_.esp[i].unexpectedResetReason=link.unexpectedResetReason;
                         status_.esp[i].exchange=(i==0?hardwareState.esp1_neck:hardwareState.esp2_eye).exchange;
                     }
                 }

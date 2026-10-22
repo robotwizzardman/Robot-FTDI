@@ -61,6 +61,9 @@ struct Link {
     Clock::time_point started{},lastReply{},lastTx{};
     Clock::time_point lastValidReply{}, rejectedAt{};
     uint8_t espWarnings=0; // transient warnings reported by the ESP (flags[6])
+    // esp_reset_reason() values reported by the ESP (bytes 40-41), from the last valid reply.
+    uint8_t resetReason=0, unexpectedResetReason=0;
+    bool resetReasonKnown=false;
     std::array<double,8> previousPosition{},previousCommand{};
     std::array<bool,8> positionValid{},commandValid{},zeroPending{};
     std::array<double,8> zeroTarget{};
@@ -89,6 +92,7 @@ struct Link {
         if(!validPair(rx.flags[0],rx.flags[1]) || !espRxCrcValid(rx)) {rejectedAt=now;return false;}
         responding=true;lastValidReply=now;
         espWarnings=validPair(rx.flags[6],rx.flags[7])?rx.flags[6]:0;
+        resetReason=rx.reset_reason;unexpectedResetReason=rx.unexpected_reset_reason;resetReasonKnown=true;
         return true;
     }
     bool rejectedRecently(Clock::time_point now=Clock::now()) const {
