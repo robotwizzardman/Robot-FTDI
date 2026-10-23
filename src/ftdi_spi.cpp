@@ -616,94 +616,105 @@ FtdiSpi::Error FtdiSpi::imuInitSensorHub(ImuModule& module)
 // End of original initialization.
 FtdiSpi::Error FtdiSpi::imuInitSensorHub(ImuModule& module)
 {
-    if (handle_ == nullptr)
-        return setError(Error::InvalidHandle, "Not open");
-
-    // IMU HP trial: keep confirmed 52 Hz and working magnetometer setup.
-    // Set all three switches false to restore the previous initialization writes.
-    constexpr bool imu52Hz = true;
-    constexpr bool imuHighPerformance = true;
-    constexpr bool magExtraWrite = true;
-    const uint8_t accelOdr = imu52Hz ? 0x30 : 0x40; // 52 / 104 Hz, +/-2g
-    const uint8_t gyroOdr = imu52Hz ? 0x3C : 0x4C; // 52 / 104 Hz, +/-2000 dps
-    uint8_t val = 0;
-    uint8_t rb = 0;
-    Error result = Error::Ok;
-
-    val = 0x00;
-    if ((result = imuWrite(module, 0x10, &val, 1)) != Error::Ok) return result;
-    if ((result = imuWrite(module, 0x11, &val, 1)) != Error::Ok) return result;
-    if ((result = imuWrite(module, 0x19, &val, 1)) != Error::Ok) return result;
-    if ((result = imuWrite(module, 0x1A, &val, 1)) != Error::Ok) return result;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-    if (imuHighPerformance) {
-        // CTRL6_C.XL_HM_MODE=0, CTRL7_G.G_HM_MODE=0: high performance.
-        // Other bits remain at their existing reset settings; no readback added.
-        val = 0x00;
-        if ((result = imuWrite(module, 0x15, &val, 1)) != Error::Ok) return result;
-        if ((result = imuWrite(module, 0x16, &val, 1)) != Error::Ok) return result;
+    // Blocking form of the phased configuration below (same writes, same waits).
+    for (std::size_t phase = 0; phase < imuConfigPhaseCount(); ++phase) {
+        unsigned delayMs = 0;
+        const auto result = imuConfigPhase(module, phase, delayMs);
+        if (result != Error::Ok) return result;
+        if (delayMs) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
     }
-
-    val = 0x80; if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-    val = 0x38; if ((result = imuWrite(module, 0x02, &val, 1)) != Error::Ok) return result;
-    val = 0x22; if ((result = imuWrite(module, 0x03, &val, 1)) != Error::Ok) return result;
-    val = 0x01; if ((result = imuWrite(module, 0x04, &val, 1)) != Error::Ok) return result;
-    val = 0x00; if ((result = imuWrite(module, 0x07, &val, 1)) != Error::Ok) return result;  // 0x07 as in working code
-    val = 0x00; if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-
-    val = 0x04; if ((result = imuWrite(module, 0x19, &val, 1)) != Error::Ok) return result;
-    val = 0x09; if ((result = imuWrite(module, 0x1A, &val, 1)) != Error::Ok) return result;
-    val = accelOdr; if ((result = imuWrite(module, 0x10, &val, 1)) != Error::Ok) return result;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    if (magExtraWrite) {
-        // Extend the existing active-hub sequence; no extra master/IMU stop-start.
-        // Sensor-hub address/data registers are needed to reach LIS3MDL over I2C.
-        struct MagSetting { uint8_t address, value; };
-        const MagSetting settings[] = {
-            {0x20, 0x78}, // LIS3MDL CTRL_REG1: XY UHP, agreed 40 Hz
-            {0x23, 0x0C}  // LIS3MDL CTRL_REG4: Z UHP, little endian
-        };
-        for (const auto& setting : settings) {
-            val = 0x80;
-            if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-            if ((result = imuWrite(module, 0x03, &setting.address, 1)) != Error::Ok) return result;
-            if ((result = imuWrite(module, 0x0E, &setting.value, 1)) != Error::Ok) return result;
-            val = 0x00;
-            if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-
-    val = 0x80; if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-    val = 0x39; if ((result = imuWrite(module, 0x02, &val, 1)) != Error::Ok) return result;
-    if (magExtraWrite) {
-        // Read mode is selected first: clearing the payload cannot write zero to CTRL_REG4.
-        // Preserve the zero payload expected by the original startup on next Online.
-        val = 0x00;
-        if ((result = imuWrite(module, 0x0E, &val, 1)) != Error::Ok) return result;
-    }
-    val = 0xA8; if ((result = imuWrite(module, 0x03, &val, 1)) != Error::Ok) return result;
-    val = 0x06; if ((result = imuWrite(module, 0x04, &val, 1)) != Error::Ok) return result;
-    if ((result = imuRead(module, 0x02, &rb, 1)) != Error::Ok) return result;
-    if ((result = imuRead(module, 0x03, &rb, 1)) != Error::Ok) return result;
-    if ((result = imuRead(module, 0x04, &rb, 1)) != Error::Ok) return result;
-    val = 0x00; if ((result = imuWrite(module, 0x01, &val, 1)) != Error::Ok) return result;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-
-    val = 0x04; if ((result = imuWrite(module, 0x19, &val, 1)) != Error::Ok) return result;
-    val = 0x09; if ((result = imuWrite(module, 0x1A, &val, 1)) != Error::Ok) return result;
-    val = accelOdr; if ((result = imuWrite(module, 0x10, &val, 1)) != Error::Ok) return result;
-    val = gyroOdr; if ((result = imuWrite(module, 0x11, &val, 1)) != Error::Ok) return result;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if ((result = imuRead(module, 0x19, &rb, 1)) != Error::Ok) return result;
-    if ((result = imuRead(module, 0x1A, &rb, 1)) != Error::Ok) return result;
-    if ((result = imuRead(module, 0x10, &rb, 1)) != Error::Ok) return result;
-
     return Error::Ok;
 }
 #endif
+
+namespace
+{
+// IMU HP trial: keep confirmed 52 Hz and working magnetometer setup.
+// Set all three switches false to restore the previous initialization writes.
+constexpr bool imu52Hz = true;
+constexpr bool imuHighPerformance = true;
+constexpr bool magExtraWrite = true;
+constexpr std::uint8_t accelOdr = imu52Hz ? 0x30 : 0x40; // 52 / 104 Hz, +/-2g
+constexpr std::uint8_t gyroOdr = imu52Hz ? 0x3C : 0x4C;  // 52 / 104 Hz, +/-2000 dps
+
+struct ImuConfigStep { bool read; std::uint8_t address, value; };
+struct ImuConfigPhase { std::vector<ImuConfigStep> steps; unsigned delayMs; };
+
+ImuConfigStep W(std::uint8_t address, std::uint8_t value) { return {false, address, value}; }
+ImuConfigStep R(std::uint8_t address) { return {true, address, 0}; }
+
+// Robot sensor-hub sequence (LSM6DS3 + LIS3MDL over the embedded I2C master).
+// Each phase ends where the previous blocking code waited; delayMs = that wait.
+// The sensor hub executes its I2C writes at the accelerometer rate (52 Hz), hence 50 ms.
+const std::vector<ImuConfigPhase>& imuConfigPhases()
+{
+    static const std::vector<ImuConfigPhase> phases = [] {
+        std::vector<ImuConfigPhase> p;
+        // A: accelerometer, gyroscope, embedded functions and I2C master off.
+        p.push_back({{W(0x10, 0x00), W(0x11, 0x00), W(0x19, 0x00), W(0x1A, 0x00)}, 20});
+        // B: high performance; LIS3MDL write (CTRL_REG3 = continuous); hub and accelerometer on.
+        ImuConfigPhase b{{}, 50};
+        if (imuHighPerformance) {
+            // CTRL6_C.XL_HM_MODE=0, CTRL7_G.G_HM_MODE=0: high performance.
+            b.steps.push_back(W(0x15, 0x00));
+            b.steps.push_back(W(0x16, 0x00));
+        }
+        for (const auto& s : {W(0x01, 0x80), W(0x02, 0x38), W(0x03, 0x22), W(0x04, 0x01),
+                              W(0x07, 0x00), // 0x07 as in working code
+                              W(0x01, 0x00), W(0x19, 0x04), W(0x1A, 0x09), W(0x10, accelOdr)})
+            b.steps.push_back(s);
+        p.push_back(b);
+        if (magExtraWrite) {
+            // C, D: LIS3MDL CTRL_REG1 (XY UHP, 40 Hz) and CTRL_REG4 (Z UHP, little endian),
+            // written by the active hub; no extra master / IMU stop-start.
+            p.push_back({{W(0x01, 0x80), W(0x03, 0x20), W(0x0E, 0x78), W(0x01, 0x00)}, 50});
+            p.push_back({{W(0x01, 0x80), W(0x03, 0x23), W(0x0E, 0x0C), W(0x01, 0x00)}, 50});
+        }
+        // E: hub reads six magnetometer bytes from 0x28 (auto-increment).
+        ImuConfigPhase e{{W(0x01, 0x80), W(0x02, 0x39)}, 5};
+        // Read mode is selected first: clearing the payload cannot write zero to CTRL_REG4.
+        if (magExtraWrite) e.steps.push_back(W(0x0E, 0x00));
+        for (const auto& s : {W(0x03, 0xA8), W(0x04, 0x06), R(0x02), R(0x03), R(0x04), W(0x01, 0x00)})
+            e.steps.push_back(s);
+        p.push_back(e);
+        // F: hub, accelerometer and gyroscope on.
+        p.push_back({{W(0x19, 0x04), W(0x1A, 0x09), W(0x10, accelOdr), W(0x11, gyroOdr)}, 50});
+        // G: readback as in the original sequence (values unused).
+        p.push_back({{R(0x19), R(0x1A), R(0x10)}, 0});
+        return p;
+    }();
+    return phases;
+}
+}
+
+std::size_t FtdiSpi::imuConfigPhaseCount()
+{
+    return imuConfigPhases().size();
+}
+
+FtdiSpi::Error FtdiSpi::imuConfigPhase(ImuModule& module, std::size_t phase, unsigned& delayMs)
+{
+    delayMs = 0;
+    if (handle_ == nullptr)
+        return setError(Error::InvalidHandle, "Not open");
+    const auto& phases = imuConfigPhases();
+    if (phase >= phases.size())
+        return setError(Error::InvalidHandle, "IMU configuration phase out of range");
+    for (const auto& step : phases[phase].steps) {
+        std::uint8_t value = step.value;
+        const Error result = step.read ? imuRead(module, step.address, &value, 1)
+                                       : imuWrite(module, step.address, &value, 1);
+        if (result != Error::Ok) return result;
+    }
+    delayMs = phases[phase].delayMs;
+    return Error::Ok;
+}
+
+FtdiSpi::Error FtdiSpi::imuWhoAmI(ImuModule& module, std::uint8_t& value)
+{
+    value = 0;
+    return imuRead(module, 0x0F, &value, 1);
+}
 // ---------------------------------------------------------------------------
 // Error helpers
 // ---------------------------------------------------------------------------

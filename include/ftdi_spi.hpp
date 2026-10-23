@@ -67,6 +67,15 @@ public:
 
     Error imuInitSensorHub(ImuModule& module);
 
+    // The same configuration split into phases for the FTDI loop: the waits fall
+    // between cycles instead of blocking one. A phase only transfers (<= 11 writes).
+    static std::size_t imuConfigPhaseCount();
+    // Executes phase `phase`; `delayMs` = minimum time before the next phase.
+    Error imuConfigPhase(ImuModule& module, std::size_t phase, unsigned& delayMs);
+    // WHO_AM_I (0x0F): 0x69 LSM6DS3, 0x6A LSM6DS3TR-C. Anything else: IMU absent / unpowered.
+    Error imuWhoAmI(ImuModule& module, std::uint8_t& value);
+    static bool imuWhoAmIValid(std::uint8_t value) { return value == 0x69 || value == 0x6A; }
+
     Error imuStreamMag(ImuModule&    module,
                    std::uint8_t* data,
                    std::size_t   len);

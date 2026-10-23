@@ -294,13 +294,18 @@ private:
         auto next = Clock::now(), nextProbe = next, nextPlot = next + 2s;
         std::uint64_t onlineRevision = 0;
         std::array<Clock::time_point, 3> lastSample{}, lastMagChange{};
-        // IMU power comes through the contactors: every ESP reset / stop switches it off and
-        // the IMU loses its configuration (accel and gyro read exactly 0). It is reconfigured
-        // once both ESPs are ready again, one IMU per cycle (a configuration blocks ~225 ms).
+        // IMU configuration runs in phases (FtdiSpi::imuConfigPhase): one phase per cycle and
+        // one IMU at a time, so the waits fall between cycles and no cycle blocks.
+        // Triggers: Online (all three in turn); WHO_AM_I not answered (absent / unpowered,
+        // retried); accel and gyro exactly 0 for 5 readings (lost power and configuration).
         std::array<int, 3> zeroReads{};
-        std::array<Clock::time_point, 3> nextReinit{};
-        std::array<Clock::duration, 3> reinitDelay{};
-        Clock::time_point espReadySince{};
+        std::array<bool, 3> needConfig{}, everConfigured{};
+        std::array<Clock::time_point, 3> nextConfig{};
+        std::array<Clock::duration, 3> configDelay{};
+        int configImu = -1;              // IMU being configured, -1: none
+        std::size_t configPhase = 0;     // next phase of configImu
+        Clock::time_point configReadyAt{};
+        bool configAfterZero = false;    // the running configuration follows a power loss
         while (!wait(0ms)) {
             const bool collect = diagnosticsEnabled_.load();
             if (collect != diagnosticsActive) {
@@ -407,16 +412,12 @@ private:
                     { std::lock_guard<std::mutex> lock(mutex_); orientationValid_ = {}; imuInfo_ = {};
                       orientationError_.fill("oczekiwanie na pomiar po konfiguracji"); }
                     lastSample.fill(Clock::now()); lastMagChange.fill(Clock::now());
-                    zeroReads = {}; nextReinit = {}; reinitDelay.fill(2s); espReadySince = {};
-                    for (int i = 0; i < 3; ++i) {
-                        const auto current = snapshot();
-                        if (current.state != State::Online || current.revision != status.revision || wait(0ms)) break;
-                        configured[i] = spi.imuInitSensorHub(*modules[i]) == FtdiSpi::Error::Ok;
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (status_.revision == status.revision) calibration_.imu[i] = configured[i] ? 1 : 0;
-                        if (!configured[i]) orientationError_[i] = std::string("blad konfiguracji: ") + spi.lastErrorText();
-                        imuInfo_[i].configured = configured[i]; imuInfo_[i].error = orientationError_[i];
-                    }
+                    // IMUs are configured in the following cycles (phased, see below).
+                    zeroReads = {}; nextConfig = {}; configDelay.fill(2s);
+                    needConfig.fill(true); everConfigured = {}; configImu = -1;
+                    { std::lock_guard<std::mutex> lock(mutex_);
+                      if (status_.revision == status.revision) calibration_.imu = {};
+                      orientationError_.fill("konfiguracja w toku"); }
                     motion_.beginEsp();
                     onlineRevision = status.revision; wasOnline = true; next = Clock::now();
                 }
@@ -455,7 +456,7 @@ private:
                         modules[i]->accel_xyz = decodeImuVector(*modules[i], motion + 6);
                         const std::array<std::int32_t, 3> zero{};
                         if (modules[i]->accel_xyz == zero && modules[i]->gyro_xyz == zero) ++zeroReads[i];
-                        else { zeroReads[i] = 0; reinitDelay[i] = 2s; }
+                        else { zeroReads[i] = 0; configDelay[i] = 2s; }
                     }
 #ifdef MAGNETOMETER_ENABLE
                     if (valid[i]) modules[i]->mag_xyz = raw;
@@ -585,27 +586,60 @@ private:
                     closeFiles();debug.flush();spi.close();wasOnline=wasRecording=false;
                     continue;
                 }
-                // IMU reconfiguration after a power loss: contactors are in series, so power is
-                // back only when both ESPs are ready; 500 ms for the converter and IMU start-up.
+                // Phased IMU configuration: at most one phase of one IMU per cycle.
                 {
                     const auto now = Clock::now();
-                    const bool espReady = motion_.espLinks[0].ready() && motion_.espLinks[1].ready();
-                    if (!espReady) espReadySince = {};
-                    else if (espReadySince == Clock::time_point{}) espReadySince = now;
-                    if (espReady && now - espReadySince >= 500ms) {
-                        for (int i = 0; i < 3; ++i) {
-                            if (!configured[i] || zeroReads[i] < 5 || now < nextReinit[i]) continue;
-                            const bool ok = spi.imuInitSensorHub(*modules[i]) == FtdiSpi::Error::Ok;
-                            const auto done = Clock::now();
-                            zeroReads[i] = 0;
-                            nextReinit[i] = done + reinitDelay[i];
-                            reinitDelay[i] = std::min<Clock::duration>(reinitDelay[i] * 2, 30s); // IMU absent: back off
-                            filters_[i].reset(); magneticFilters_[i].reset();
-                            previousValid[i] = false; lastMagChange[i] = done; lastSample[i] = done;
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            ++imuInfo_[i].reinitCount; imuInfo_[i].lastReinit = done;
-                            if (!ok) orientationError_[i] = std::string("blad rekonfiguracji: ") + spi.lastErrorText();
-                            break; // one IMU per cycle
+                    // An IMU that lost power reads accel and gyro exactly 0: configure it again.
+                    for (int i = 0; i < 3; ++i)
+                        if (configured[i] && zeroReads[i] >= 5 && now >= nextConfig[i] && !needConfig[i]) {
+                            needConfig[i] = true; configured[i] = false; zeroReads[i] = 0;
+                        }
+                    auto finish = [&](int i, bool ok, const std::string& error, bool backoff) {
+                        const auto done = Clock::now();
+                        configImu = -1;
+                        needConfig[i] = false;
+                        configured[i] = ok;
+                        nextConfig[i] = done + (backoff ? configDelay[i] : Clock::duration(1s));
+                        if (!ok && backoff) configDelay[i] = std::min<Clock::duration>(configDelay[i] * 2, 30s);
+                        filters_[i].reset(); magneticFilters_[i].reset();
+                        previousValid[i] = false; zeroReads[i] = 0; lastMagChange[i] = done; lastSample[i] = done;
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (status_.revision != onlineRevision) return;
+                        calibration_.imu[i] = ok ? 1 : 0;
+                        imuInfo_[i].configured = ok;
+                        if (ok && configAfterZero) { ++imuInfo_[i].reinitCount; imuInfo_[i].lastReinit = done; }
+                        if (!ok) orientationError_[i] = error;
+                        imuInfo_[i].error = orientationError_[i];
+                    };
+                    // Not answering IMUs (WHO_AM_I) are retried: one cheap read, no configuration.
+                    if (configImu < 0)
+                        for (int i = 0; i < 3; ++i)
+                            if (!configured[i] && !needConfig[i] && now >= nextConfig[i]) needConfig[i] = true;
+                    if (configImu < 0) {
+                        for (int i = 0; i < 3; ++i) if (needConfig[i]) {
+                            std::uint8_t who = 0;
+                            const bool read = spi.imuWhoAmI(*modules[i], who) == FtdiSpi::Error::Ok;
+                            if (!read || !FtdiSpi::imuWhoAmIValid(who)) {
+                                char text[64];
+                                std::snprintf(text, sizeof(text), "IMU nie odpowiada (WHO_AM_I = 0x%02X)", unsigned(who));
+                                finish(i, false, read ? text : std::string("blad odczytu WHO_AM_I: ") + spi.lastErrorText(), false);
+                                break;
+                            }
+                            configImu = i; configPhase = 0; configReadyAt = now;
+                            configAfterZero = everConfigured[i];
+                            break;
+                        }
+                    }
+                    if (configImu >= 0 && now >= configReadyAt) {
+                        const int i = configImu;
+                        unsigned delayMs = 0;
+                        if (spi.imuConfigPhase(*modules[i], configPhase, delayMs) != FtdiSpi::Error::Ok) {
+                            finish(i, false, std::string("blad konfiguracji: ") + spi.lastErrorText(), true);
+                        } else if (++configPhase < FtdiSpi::imuConfigPhaseCount()) {
+                            configReadyAt = Clock::now() + std::chrono::milliseconds(delayMs);
+                        } else {
+                            everConfigured[i] = true; configDelay[i] = 2s;
+                            finish(i, true, {}, false);
                         }
                     }
                 }
