@@ -2413,6 +2413,8 @@ static void drawRootGui(
                         ? u8"Konfiguracja wysłana (bez odczytu zwrotnego - nie potwierdza obecności IMU)."
                         : u8"Konfiguracja nie wysłana.");
                     ImGui::Text(u8"Odczyty od Online: %d, ostatni odczyt SPI: %s", info.samples, info.read ? "OK" : u8"błąd");
+                    if (info.whoAmICount) ImGui::Text(u8"WHO_AM_I: 0x%02X (oczekiwane 0x69 / 0x6A), odczytów: %d",
+                        unsigned(info.whoAmI), info.whoAmICount);
                     auto vector = [](const char* name, const std::array<std::int32_t, 3>& v, bool changing) {
                         ImGui::Text(u8"%s: %6d %6d %6d  %s", name, int(v[0]), int(v[1]), int(v[2]),
                             changing ? u8"(zmienia się)" : u8"(bez zmian)");

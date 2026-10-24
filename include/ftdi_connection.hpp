@@ -107,6 +107,8 @@ public:
         bool accelChanging = false, gyroChanging = false, magChanging = false; // vs. previous reading
         double magUnchangedMs = 0;
         std::string error;        // configuration / read / orientation
+        int whoAmICount = 0;      // WHO_AM_I reads since Online
+        std::uint8_t whoAmI = 0;  // last WHO_AM_I value (0x69 / 0x6A expected)
         int reinitCount = 0;      // reconfigurations after a power loss (contactors off)
         std::chrono::steady_clock::time_point lastReinit{};
     };
@@ -306,6 +308,25 @@ private:
         std::size_t configPhase = 0;     // next phase of configImu
         Clock::time_point configReadyAt{};
         bool configAfterZero = false;    // the running configuration follows a power loss
+        // Reconfiguration of a stuck magnetometer: earliest next attempt and back-off.
+        std::array<Clock::time_point, 3> nextMagConfig{};
+        std::array<Clock::duration, 3> magConfigDelay{};
+        // imu_debug.csv: every reading and every configuration event of every IMU,
+        // independent of the state of the other IMUs.
+        auto imuRecord = [&](int i, bool ok, const std::string& text) {
+            ImuDebugWriter::Record r;
+            r.session = debugSession; r.revision = onlineRevision; r.cycle = attempts; r.sensor = unsigned(i);
+            r.time = std::chrono::duration<double, std::milli>(Clock::now() - debugStart).count();
+            r.valid = ok; r.vectors.fill(missing); r.norm = r.smoothNorm = missing;
+            std::snprintf(r.error.data(), r.error.size(), "%s", text.c_str());
+            return r;
+        };
+        auto logImuEvent = [&](int i, bool ok, const std::string& text, unsigned value = 0) {
+            if (!diagnosticsEnabled_.load()) return;
+            auto r = imuRecord(i, ok, text);
+            r.bytes[0] = value;
+            debug.push(r);
+        };
         while (!wait(0ms)) {
             const bool collect = diagnosticsEnabled_.load();
             if (collect != diagnosticsActive) {
@@ -415,6 +436,7 @@ private:
                     // IMUs are configured in the following cycles (phased, see below).
                     zeroReads = {}; nextConfig = {}; configDelay.fill(2s);
                     needConfig.fill(true); everConfigured = {}; configImu = -1;
+                    nextMagConfig = {}; magConfigDelay.fill(2s);
                     { std::lock_guard<std::mutex> lock(mutex_);
                       if (status_.revision == status.revision) calibration_.imu = {};
                       orientationError_.fill("konfiguracja w toku"); }
@@ -443,14 +465,31 @@ private:
                 for (int i = 0; i < 3; ++i) {
                     const auto current = snapshot();
                     if (current.state != State::Online || current.revision != onlineRevision || wait(0ms)) break;
-                    if (!configured[i]) continue;
                     // Preserve the original acquisition order: gyro/accel, then sensor hub.
                     std::uint8_t motion[12]{};
                     const auto motionResult = spi.imuRead(*modules[i], 0x22, motion, 12);
                     std::uint8_t bytes[6]{};
-                    valid[i] = spi.imuRead(*modules[i], 0x2E, bytes, 6) == FtdiSpi::Error::Ok;
-                    valid[i] = valid[i] && motionResult == FtdiSpi::Error::Ok;
+                    const bool magRead = spi.imuRead(*modules[i], 0x2E, bytes, 6) == FtdiSpi::Error::Ok;
                     const auto raw = decodeImuVector(*modules[i], bytes);
+                    if (!configured[i]) {
+                        // Not configured (configuration running / WHO_AM_I failed): the reading is
+                        // only logged, nothing else uses it.
+                        if (collect) {
+                            auto r = imuRecord(i, magRead && motionResult == FtdiSpi::Error::Ok, "nieskonfigurowane");
+                            for (int j = 0; j < 6; ++j) r.bytes[j] = bytes[j];
+                            for (int j = 0; j < 12; ++j) r.bytes[6+j] = motion[j];
+                            const auto g = decodeImuVector(*modules[i], motion);
+                            const auto a = decodeImuVector(*modules[i], motion + 6);
+                            for (int axis = 0; axis < 3; ++axis) {
+                                r.vectors[axis] = raw[axis];
+                                r.vectors[21+axis] = a[axis] * 0.000061;
+                                r.vectors[24+axis] = g[axis] * 0.070;
+                            }
+                            debug.push(r);
+                        }
+                        continue;
+                    }
+                    valid[i] = magRead && motionResult == FtdiSpi::Error::Ok;
                     if (motionResult == FtdiSpi::Error::Ok) {
                         modules[i]->gyro_xyz = decodeImuVector(*modules[i], motion);
                         modules[i]->accel_xyz = decodeImuVector(*modules[i], motion + 6);
@@ -470,6 +509,7 @@ private:
                     }
                     const auto sampleTime = Clock::now();
                     if (valid[i] && (!previousValid[i] || raw != previous[i])) lastMagChange[i] = sampleTime;
+                    if (valid[i] && previousValid[i] && raw != previous[i]) magConfigDelay[i] = 2s; // magnetometer alive
                     const double dt = std::chrono::duration<double>(sampleTime - lastSample[i]).count();
                     lastSample[i] = sampleTime;
                     double magneticNorm = 0;
@@ -501,7 +541,7 @@ private:
                                 + ", dt=" + std::to_string(dt*1000) + " ms";
                         }
                     }
-                    if (collect && configured[0] && configured[1] && configured[2]) {
+                    if (collect) {
                         ImuDebugWriter::Record record;
                         record.session = debugSession; record.revision = onlineRevision;
                         record.cycle = attempts; record.sensor = unsigned(i);
@@ -593,6 +633,17 @@ private:
                     for (int i = 0; i < 3; ++i)
                         if (configured[i] && zeroReads[i] >= 5 && now >= nextConfig[i] && !needConfig[i]) {
                             needConfig[i] = true; configured[i] = false; zeroReads[i] = 0;
+                            logImuEvent(i, false, "akcelerometr i zyroskop = 0 przez 5 odczytow: rekonfiguracja");
+                        }
+                    // Magnetometer (LIS3MDL behind the sensor hub) stuck while the IMU itself works:
+                    // configure the IMU again; repeated failures back off (2, 4, 8 ... 30 s).
+                    for (int i = 0; i < 3; ++i)
+                        if (configured[i] && zeroReads[i] == 0 && now - lastMagChange[i] >= 1s
+                            && now >= nextConfig[i] && now >= nextMagConfig[i] && !needConfig[i]) {
+                            needConfig[i] = true; configured[i] = false;
+                            nextMagConfig[i] = now + magConfigDelay[i];
+                            magConfigDelay[i] = std::min<Clock::duration>(magConfigDelay[i] * 2, 30s);
+                            logImuEvent(i, false, "magnetometr bez zmian przez 1 s: rekonfiguracja");
                         }
                     auto finish = [&](int i, bool ok, const std::string& error, bool backoff) {
                         const auto done = Clock::now();
@@ -611,6 +662,10 @@ private:
                         if (!ok) orientationError_[i] = error;
                         imuInfo_[i].error = orientationError_[i];
                     };
+                    auto logFinish = [&](int i, bool ok, const std::string& error, bool backoff) {
+                        logImuEvent(i, ok, ok ? std::string("konfiguracja zakonczona") : error);
+                        finish(i, ok, error, backoff);
+                    };
                     // Not answering IMUs (WHO_AM_I) are retried: one cheap read, no configuration.
                     if (configImu < 0)
                         for (int i = 0; i < 3; ++i)
@@ -619,10 +674,17 @@ private:
                         for (int i = 0; i < 3; ++i) if (needConfig[i]) {
                             std::uint8_t who = 0;
                             const bool read = spi.imuWhoAmI(*modules[i], who) == FtdiSpi::Error::Ok;
+                            {
+                                char text[64];
+                                std::snprintf(text, sizeof(text), "WHO_AM_I = 0x%02X%s", unsigned(who), read ? "" : " (blad odczytu SPI)");
+                                logImuEvent(i, read && FtdiSpi::imuWhoAmIValid(who), text, who);
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                imuInfo_[i].whoAmI = who; ++imuInfo_[i].whoAmICount;
+                            }
                             if (!read || !FtdiSpi::imuWhoAmIValid(who)) {
                                 char text[64];
                                 std::snprintf(text, sizeof(text), "IMU nie odpowiada (WHO_AM_I = 0x%02X)", unsigned(who));
-                                finish(i, false, read ? text : std::string("blad odczytu WHO_AM_I: ") + spi.lastErrorText(), false);
+                                logFinish(i, false, read ? text : std::string("blad odczytu WHO_AM_I: ") + spi.lastErrorText(), false);
                                 break;
                             }
                             configImu = i; configPhase = 0; configReadyAt = now;
@@ -634,12 +696,17 @@ private:
                         const int i = configImu;
                         unsigned delayMs = 0;
                         if (spi.imuConfigPhase(*modules[i], configPhase, delayMs) != FtdiSpi::Error::Ok) {
-                            finish(i, false, std::string("blad konfiguracji: ") + spi.lastErrorText(), true);
-                        } else if (++configPhase < FtdiSpi::imuConfigPhaseCount()) {
-                            configReadyAt = Clock::now() + std::chrono::milliseconds(delayMs);
+                            logFinish(i, false, std::string("blad konfiguracji, faza ") + char('A' + configPhase)
+                                + ": " + spi.lastErrorText(), true);
                         } else {
-                            everConfigured[i] = true; configDelay[i] = 2s;
-                            finish(i, true, {}, false);
+                            logImuEvent(i, true, std::string("konfiguracja: faza ") + char('A' + configPhase)
+                                + " OK, nastepna po " + std::to_string(delayMs) + " ms");
+                            if (++configPhase < FtdiSpi::imuConfigPhaseCount()) {
+                                configReadyAt = Clock::now() + std::chrono::milliseconds(delayMs);
+                            } else {
+                                everConfigured[i] = true; configDelay[i] = 2s;
+                                logFinish(i, true, {}, false);
+                            }
                         }
                     }
                 }

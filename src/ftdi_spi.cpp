@@ -631,7 +631,7 @@ namespace
 {
 // IMU HP trial: keep confirmed 52 Hz and working magnetometer setup.
 // Set all three switches false to restore the previous initialization writes.
-constexpr bool imu52Hz = true;
+constexpr bool imu52Hz = false; // 2026-10-24: 104 Hz (sensor hub reads the magnetometer at this rate)
 constexpr bool imuHighPerformance = true;
 constexpr bool magExtraWrite = true;
 constexpr std::uint8_t accelOdr = imu52Hz ? 0x30 : 0x40; // 52 / 104 Hz, +/-2g
@@ -665,9 +665,9 @@ const std::vector<ImuConfigPhase>& imuConfigPhases()
             b.steps.push_back(s);
         p.push_back(b);
         if (magExtraWrite) {
-            // C, D: LIS3MDL CTRL_REG1 (XY UHP, 40 Hz) and CTRL_REG4 (Z UHP, little endian),
+            // C, D: LIS3MDL CTRL_REG1 (XY UHP, 80 Hz; 40 Hz = 0x78) and CTRL_REG4 (Z UHP, little endian),
             // written by the active hub; no extra master / IMU stop-start.
-            p.push_back({{W(0x01, 0x80), W(0x03, 0x20), W(0x0E, 0x78), W(0x01, 0x00)}, 50});
+            p.push_back({{W(0x01, 0x80), W(0x03, 0x20), W(0x0E, 0x7C), W(0x01, 0x00)}, 50});
             p.push_back({{W(0x01, 0x80), W(0x03, 0x23), W(0x0E, 0x0C), W(0x01, 0x00)}, 50});
         }
         // E: hub reads six magnetometer bytes from 0x28 (auto-increment).

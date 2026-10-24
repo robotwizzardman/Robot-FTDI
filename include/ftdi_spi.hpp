@@ -75,7 +75,6 @@ public:
     // WHO_AM_I (0x0F): 0x69 LSM6DS3, 0x6A LSM6DS3TR-C. Anything else: IMU absent / unpowered.
     Error imuWhoAmI(ImuModule& module, std::uint8_t& value);
     static bool imuWhoAmIValid(std::uint8_t value) { return value == 0x69 || value == 0x6A; }
-
     Error imuStreamMag(ImuModule&    module,
                    std::uint8_t* data,
                    std::size_t   len);
