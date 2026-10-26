@@ -53,7 +53,7 @@ static constexpr float PI_F = 3.14159265358979323846f;
 static constexpr float GUI_NECK_LIMIT      = 30.0f;  // deg
 static constexpr float GUI_EYE_LIMIT       = 25.0f;  // deg
 static constexpr float GUI_LIP_LIMIT       = static_cast<float>(LIP_LIMIT);  // deg
-static constexpr float GUI_JAW_PITCH_LIMIT = 30.0f;  // deg
+static constexpr float GUI_JAW_PITCH_LIMIT = 20.0f;  // deg; above ~24 deg the jaw linkage IK turns back
 static constexpr float GUI_JAW_SLIDE_LIMIT = 14.0f;  // drawing scale; actual travel comes from homing
 static std::array<float,2> jawTravel{};
 static int selectedDebugAxis=-1;

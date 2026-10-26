@@ -37,6 +37,8 @@ inline bool active(int a) {return a!=6 && a!=7;}
 // Allowed jump between frames: factor x max_speed (config.csv) x dt.
 // Jaw pitch (neck 6-7, axes 14-15) uses potentiometers whose ADC noise needs a wider margin.
 inline double jumpFactor(int a) {return a==14 || a==15 ? 100.0 : 3.0;}
+// Jaw pitch potentiometer readings (deg, 90 = centre): allowed range instead of a jump check.
+constexpr double potentiometerMin=10.0, potentiometerMax=170.0;
 struct Link {
     using Clock=std::chrono::steady_clock;
     enum class Phase {Resetting,Synchronizing,Ready,Fault};
@@ -179,6 +181,16 @@ struct Link {
         for(int n=0;n<8;++n) {
             const int a=base+n;if(!active(a)) continue;
             const double v=n<6?rx.encoder[n]:rx.analog[n-6]-90.0;
+            if(n>=6) {
+                // Jaw pitch potentiometers: absolute, noisy; no jump check. A reading outside
+                // 10..170 deg means a serious fault or a wiper that lost contact.
+                const double angle=rx.analog[n-6];
+                if(!std::isfinite(angle) || angle<potentiometerMin || angle>potentiometerMax) {
+                    fail("Potencjometr poza zakresem 10-170 deg: motor "+std::to_string(n));return Reply::Failed;
+                }
+                positions[n]=v;
+                continue;
+            }
             if(!std::isfinite(v) || std::abs(v)>limit(a)) {
                 positionSuspect=true;fail("Nieprawidlowy odczyt pozycji: motor "+std::to_string(n));return Reply::Failed;
             }
