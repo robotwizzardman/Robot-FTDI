@@ -126,7 +126,7 @@ extern "C"
 inline FtdiSpi::Error openRobot(FtdiSpi& spi, SharedState& state)
 {
     FtdiSpi::Config cfg{};
-    cfg.clockHz        = 500000;
+    cfg.clockHz        = 200000;
     cfg.latencyTimerMs = 2;
     cfg.spiMode        = SPI_CONFIG_OPTION_MODE0 | SPI_CONFIG_OPTION_CS_DBUS4 | SPI_CONFIG_OPTION_CS_ACTIVELOW;
     cfg.channelIndex   = 0;

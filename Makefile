@@ -112,7 +112,8 @@ GUI_SYSTEM_LIBS := \
 	-lshell32 \
 	-lole32 \
 	-lstrmiids \
-	-luuid
+	-luuid \
+	-lwinmm
 
 
 TARGET := robot_ftdi.exe

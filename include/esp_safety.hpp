@@ -16,7 +16,7 @@
 // knows it was not reset deliberately; the PC sees an unexpected index.
 // No floats or padding are repurposed.
 namespace esp_safety {
-constexpr uint8_t Probe=1, Reset=2, RelayOff=4, TlcOff=8, Sync=16;
+constexpr uint8_t Probe=1, Reset=2, RelayOff=4, TlcOff=8;
 constexpr auto handshakeTimeout=std::chrono::seconds(5);
 // No exchange with an ESP for this long after its RESET: it boots and starts
 // its SPI slave without CS activity. The handshake timeout counts afterwards.
@@ -81,10 +81,10 @@ struct Link {
     uint8_t advance() {const uint8_t sent=sequence;if(locked) sequence=next(sequence);return sent;}
     void control(EspTx& tx) {
         tx={};tx.cmd_jog=0xff;
-        header(tx,phase==Phase::Resetting?Reset:phase==Phase::Synchronizing?Sync:uint8_t(Probe|RelayOff|TlcOff),sequence);
+        header(tx,phase==Phase::Resetting?Reset:phase==Phase::Synchronizing?uint8_t(0):uint8_t(Probe|RelayOff|TlcOff),sequence);
         // RESET is a one-shot request. Missing replies must never resend it.
         // Its own reply was prepared before the restart and is ignored;
-        // further exchanges poll SYNC until the restarted ESP sends index FF.
+        // further exchanges (no request) poll until the restarted ESP sends index FF.
         if(phase==Phase::Resetting) {phase=Phase::Synchronizing;ignoreReply=true;}
     }
     // Reply integrity: status pair and CRC. A rejected reply is transient: it is only

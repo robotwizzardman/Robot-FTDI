@@ -35,7 +35,7 @@ jaw_range,0,0
 jaw_range,1,0
 homing,0,750
 homing,1,-750
-homing,2,-750
+homing,2,750
 homing,3,4
 homing,4,4
 homing,5,30

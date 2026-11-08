@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <dshow.h>
+#include <mmsystem.h>
 #elif defined(__linux__)
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -1076,8 +1077,12 @@ static void drawEyesTab(PoseState& pose, const GLTexture& camera1, const GLTextu
 
     const float gap = 14.0f * scale;
     const float controlWidth = 160.0f * scale;
+    // Height of everything except the camera images (titles, mode row, value table),
+    // measured in the previous frame, so the tab fits without scrolling.
+    static float reserve = 170.0f * scale;
+    const float startY = ImGui::GetCursorScreenPos().y;
     const float cameraWidth = std::max(1.0f, std::min({720.0f * scale,
-        (avail.x - 3.0f * gap - 2.0f * controlWidth) * 0.5f, (avail.y - 170.0f * scale) * 0.75f}));
+        (avail.x - 3.0f * gap - 2.0f * controlWidth) * 0.5f, (avail.y - reserve) * 0.75f}));
     const float cameraHeight = cameraWidth * 4.0f / 3.0f;
     static bool swapped = false;
     const float totalWidth = cameraWidth * 2 + controlWidth * 2 + gap * 3;
@@ -1208,6 +1213,7 @@ static void drawEyesTab(PoseState& pose, const GLTexture& camera1, const GLTextu
 
         ImGui::EndTable();
     }
+    reserve = std::max(0.0f, ImGui::GetItemRectMax().y - startY - cameraHeight + 1.0f);
 }
 
 static ImVec2 normalizedToImage(const ImageCanvasResult& canvas, float x, float y)
@@ -1896,7 +1902,7 @@ static void drawHomingTab(FtdiConnection& connection)
         const std::string homingName=title;
         if(homingName=="Homing oczu" || homingName=="Homing szcz\u0119ki") {
             const bool eyes=homingName=="Homing oczu";
-            const char* labels[]={"Poziom: JOG pierwszy kierunek", "Poziom: JOG drugi kierunek", "Pion: JOG w dol", "Poziom: czas jazdy w kazdym kierunku [s]", "Pion: czas jazdy w dol [s]", "Pion: podniesienie [jednostki ESP]", "Pauza po zatrzymaniu [s]", "Limit czasu dojazdu do pozycji [s]", "Posuw: JOG pierwszy kierunek", "Posuw: JOG drugi kierunek", "Posuw: czas jazdy w kazdym kierunku [s]", "Pauza posuwu [s]"};
+            const char* labels[]={"Poziom: JOG pierwszy kierunek", "Poziom: JOG drugi kierunek", "Pion: JOG w gore", "Poziom: czas jazdy w kazdym kierunku [s]", "Pion: czas jazdy w gore [s]", "Pion: zjazd od gornej granicy [jednostki ESP]", "Pauza po zatrzymaniu [s]", "Limit czasu dojazdu do pozycji [s]", "Posuw: JOG pierwszy kierunek", "Posuw: JOG drugi kierunek", "Posuw: czas jazdy w kazdym kierunku [s]", "Pauza posuwu [s]"};
             ImGui::BeginDisabled(motion.moving || motion.procedure || motion.jogging);
             for(int i=eyes?0:8;i<(eyes?8:12);++i) {
                 double value=motion.homing[i];
@@ -2303,6 +2309,13 @@ static void drawRootGui(
                 : online ? u8"FT232H otwarty, komunikacja włączona. Kliknij: Offline."
                 : u8"FT232H otwarty, komunikacja wyłączona. Kliknij: Online.");
             if (!status.error.empty()) ImGui::TextWrapped(u8"Powód: %s", status.error.c_str());
+            // Online, but neither ESP answers and no IMU data changes (an unpowered bus reads zeros).
+            if (online && !status.esp[0].responding && !status.esp[1].responding) {
+                bool imuAlive = false;
+                for (const auto& imu : connection.imuInfo())
+                    imuAlive = imuAlive || imu.accelChanging || imu.gyroChanging || imu.magChanging;
+                if (!imuAlive) ImGui::TextUnformatted(u8"Brak odpowiedzi, możliwy brak zasilania.");
+            }
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
@@ -2571,6 +2584,32 @@ static int runGui()
     cv::Mat frame1;
     cv::Mat frame2;
 
+    // F11: full screen on the monitor that holds most of the window / back to the previous window.
+    int windowedX = 0, windowedY = 0, windowedW = 1920, windowedH = 1080;
+    auto toggleFullscreen = [&] {
+        if (glfwGetWindowMonitor(window)) {
+            glfwSetWindowMonitor(window, nullptr, windowedX, windowedY, windowedW, windowedH, 0);
+            return;
+        }
+        glfwGetWindowPos(window, &windowedX, &windowedY);
+        glfwGetWindowSize(window, &windowedW, &windowedH);
+        int count = 0;
+        GLFWmonitor** monitors = glfwGetMonitors(&count);
+        GLFWmonitor* best = glfwGetPrimaryMonitor();
+        long bestArea = -1;
+        for (int i = 0; i < count; ++i) {
+            int mx = 0, my = 0;
+            glfwGetMonitorPos(monitors[i], &mx, &my);
+            const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
+            if (!mode) continue;
+            const long w = std::max(0, std::min(windowedX + windowedW, mx + mode->width) - std::max(windowedX, mx));
+            const long h = std::max(0, std::min(windowedY + windowedH, my + mode->height) - std::max(windowedY, my));
+            if (w * h > bestArea) { bestArea = w * h; best = monitors[i]; }
+        }
+        if (const GLFWvidmode* mode = best ? glfwGetVideoMode(best) : nullptr)
+            glfwSetWindowMonitor(window, best, 0, 0, mode->width, mode->height, mode->refreshRate);
+    };
+
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
@@ -2628,6 +2667,8 @@ static int runGui()
 
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
+        // Switched between frames, so the next frame is laid out for the new size.
+        if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) toggleFullscreen();
     }
 
     connection.stop();
@@ -2664,6 +2705,10 @@ int main()
 #endif
         return running ? 0 : 1;
     }
+#ifdef _WIN32
+    // 1 ms system timer (default ~15.6 ms): even SPI frame spacing from the worker's waits.
+    timeBeginPeriod(1);
+#endif
     // GUI runs in its own thread. Hardware/planner workers can be added later.
     int guiResult = 0;
 
@@ -2674,6 +2719,9 @@ int main()
         });
 
     guiThread.join();
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
     return guiResult;
 }
 

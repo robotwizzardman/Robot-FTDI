@@ -25,7 +25,7 @@ public:
         std::array<double,2> jawRange{};
         std::array<int,2> tensionPwm{{-800,550}};
         std::array<double,2> tensionPhaseSeconds{{0.99,0.99}}; int tensionCycles=3;
-        // Eyes: forward/reverse/down PWM, horizontal/down times, rise, pause, return timeout.
+        // Eyes: forward/reverse/up PWM, horizontal/up times, travel back from the upper limit, pause, return timeout.
         // Jaw: forward/reverse PWM, travel time, pause.
         std::array<double,12> homing{{750,-750,-750,4,4,30,1,4,612,-612,4,1}};
         bool connected=false, moving=false, procedure=false, jogging=false;
@@ -169,7 +169,7 @@ public:
     Clock::time_point zeroSentAt{};
     int jogAxis=-1, jogDirection=0, stage=0;
     Clock::time_point lastJog{}, stageStart{};
-    std::array<double,2> first{}, second{}, midpoint{}, pitchRaised{};
+    std::array<double,2> first{}, second{}, midpoint{}, pitchTarget{};
 
     MotionControl() {
         std::ifstream f("config.csv"); std::string line;
@@ -450,7 +450,7 @@ public:
                     if(stage==8) {
                         bool at=true;
                         for(int a=2;a<=3;++a) {
-                            values[a]=pitchRaised[a-2];
+                            values[a]=pitchTarget[a-2];
                             at &= std::abs(measuredCommand(a)-values[a])<0.05;
                         }
                         if(at) nextStage=true;
@@ -589,7 +589,8 @@ public:
         if(nextStage) {
             int begin=mode==Mode::Eyes?0:4;
             if(mode==Mode::Eyes && stage==7)
-                for(int n=0;n<2;++n) pitchRaised[n]=measuredCommand(2+n)+view.homing[5];
+                // Back off from the upper limit, opposite to the homing JOG direction.
+                for(int n=0;n<2;++n) pitchTarget[n]=measuredCommand(2+n)-(view.homing[2]<0?-1.0:1.0)*view.homing[5];
             if(stage==1 && mode!=Mode::Tension) for(int n=0;n<2;++n) first[n]=measuredCommand(begin+n);
             if(stage==3 && mode!=Mode::Tension) {
                 bool valid=true;
