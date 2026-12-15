@@ -389,9 +389,24 @@ public:
         return focus_;
     }
 
+    bool rotated180() const { return rotated180_; }
+    void setRotated180(bool value) { rotated180_ = value; }
+    // Saved autofocus state (-1 = not set): applied whenever the camera (re)connects.
+    int desiredAutofocus()
+    {
+        std::lock_guard<std::mutex> lock(focusMutex_);
+        return desiredAuto_;
+    }
+    void restoreAutofocus(int enabled)
+    {
+        std::lock_guard<std::mutex> lock(focusMutex_);
+        desiredAuto_ = enabled < 0 ? -1 : (enabled ? 1 : 0);
+    }
+
     void setAutofocus(bool enabled)
     {
         std::lock_guard<std::mutex> lock(focusMutex_);
+        desiredAuto_ = enabled ? 1 : 0;
         requestedAuto_ = enabled ? 1 : 0;
         focus_.pending = true;
         focus_.autoPending = true;
@@ -557,6 +572,11 @@ private:
         {
             std::lock_guard<std::mutex> lock(focusMutex_);
             focus_ = initial;
+            if (desiredAuto_ >= 0)
+            {
+                requestedAuto_ = desiredAuto_;
+                focus_.pending = focus_.autoPending = true;
+            }
         }
         updateFocus(camera, true);
         auto lastPoll = std::chrono::steady_clock::now();
@@ -606,7 +626,48 @@ private:
     int requestedAuto_ = -1;
     int requestedFocus_ = 0;
     bool focusRequested_ = false;
+    int desiredAuto_ = -1;
+    std::atomic<bool> rotated180_{false};
 };
+
+// Camera settings in config.csv: camera_rotate180,<index>,0/1 and camera_autofocus,<index>,0/1.
+static void loadCameraConfig(CameraWorker& first, CameraWorker& second)
+{
+    std::lock_guard<std::mutex> lock(configFileMutex());
+    std::ifstream file("config.csv");
+    std::string line;
+    while (std::getline(file, line))
+    {
+        std::replace(line.begin(), line.end(), ',', ' ');
+        std::istringstream row(line);
+        std::string kind; int index; double value;
+        if (!(row >> kind >> index >> value) || (index != 0 && index != 1)) continue;
+        CameraWorker& camera = index == 0 ? first : second;
+        if (kind == "camera_rotate180") camera.setRotated180(value != 0);
+        if (kind == "camera_autofocus") camera.restoreAutofocus(value != 0 ? 1 : 0);
+    }
+}
+
+static void saveCameraConfig(CameraWorker& first, CameraWorker& second)
+{
+    std::lock_guard<std::mutex> lock(configFileMutex());
+    std::vector<std::string> rows;
+    {
+        std::ifstream in("config.csv");
+        std::string line;
+        while (std::getline(in, line)) if (!guiConfigRow(line)) rows.push_back(line);
+    }
+    if (rows.empty()) rows.push_back("kind,axis,value");
+    std::ofstream out("config.csv");
+    out << rows[0] << '\n';
+    for (CameraWorker* camera : {&first, &second})
+    {
+        out << "camera_rotate180," << camera->index() << ',' << (camera->rotated180() ? 1 : 0) << '\n';
+        const int automatic = camera->desiredAutofocus();
+        if (automatic >= 0) out << "camera_autofocus," << camera->index() << ',' << automatic << '\n';
+    }
+    for (size_t i = 1; i < rows.size(); ++i) out << rows[i] << '\n';
+}
 
 // Number of video capture devices the system lists now (DirectShow / V4L2 order = camera index).
 static int countVideoDevices()
@@ -1144,8 +1205,10 @@ static bool drawEyeCamera(
 }
 
 
-static void drawCameraFocus(CameraWorker& camera, float width, float height)
+// Returns true when a saved camera setting (autofocus, rotation) changed.
+static bool drawCameraFocus(CameraWorker& camera, float width, float height)
 {
+    bool changed = false;
     ImGui::PushID(camera.index());
     const CameraFocusState state = camera.focusState();
     ImGui::BeginChild("focus_controls", ImVec2(width, height), false);
@@ -1153,10 +1216,16 @@ static void drawCameraFocus(CameraWorker& camera, float width, float height)
     ImGui::BeginDisabled(!state.connected || !state.autoSupported || state.pending);
     if (state.autoValid && state.autofocus)
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.45f, 0.26f, 1.0f));
+    const float halfWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     const char* label = !state.autoValid ? "Autofocus: ?" : state.autofocus ? "Autofocus: ON" : "Autofocus: OFF";
-    if (ImGui::Button(label, ImVec2(-1, 0))) camera.setAutofocus(!state.autoValid || !state.autofocus);
+    if (ImGui::Button(label, ImVec2(halfWidth, 0))) {camera.setAutofocus(!state.autoValid || !state.autofocus);changed = true;}
     if (state.autoValid && state.autofocus) ImGui::PopStyleColor();
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    const bool rotated = camera.rotated180();
+    if (rotated) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.45f, 0.26f, 1.0f));
+    if (ImGui::Button(rotated ? "Obrót 180°: ON" : "Obrót 180°: OFF", ImVec2(-1, 0))) {camera.setRotated180(!rotated);changed = true;}
+    if (rotated) ImGui::PopStyleColor();
     ImGui::TextUnformatted("Ostrość");
     const bool automatic = state.autoSupported && (!state.autoValid || state.autofocus);
     ImGui::BeginDisabled(!state.connected || !state.manualSupported || automatic || state.autoPending);
@@ -1177,6 +1246,7 @@ static void drawCameraFocus(CameraWorker& camera, float width, float height)
     if (!state.error.empty()) ImGui::TextWrapped("%s", state.error.c_str());
     ImGui::EndChild();
     ImGui::PopID();
+    return changed;
 }
 
 static void drawEyesTab(PoseState& pose, const GLTexture& camera1, const GLTexture& camera2,
@@ -1197,7 +1267,8 @@ static void drawEyesTab(PoseState& pose, const GLTexture& camera1, const GLTextu
     static bool swapped = false;
     const float totalWidth = cameraWidth * 2 + controlWidth * 2 + gap * 3;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (avail.x - totalWidth) * 0.5f));
-    drawCameraFocus(swapped ? worker2 : worker1, controlWidth, cameraHeight + ImGui::GetTextLineHeightWithSpacing());
+    if (drawCameraFocus(swapped ? worker2 : worker1, controlWidth, cameraHeight + ImGui::GetTextLineHeightWithSpacing()))
+        saveCameraConfig(worker1, worker2);
     ImGui::SameLine(0, gap);
     ImGui::BeginGroup();
     float leftYaw = pose.eye_left_yaw;
@@ -1219,7 +1290,8 @@ static void drawEyesTab(PoseState& pose, const GLTexture& camera1, const GLTextu
         rightYaw, rightPitch, ImVec2(cameraWidth, cameraHeight));
     ImGui::EndGroup();
     ImGui::SameLine(0, gap);
-    drawCameraFocus(swapped ? worker1 : worker2, controlWidth, cameraHeight + ImGui::GetTextLineHeightWithSpacing());
+    if (drawCameraFocus(swapped ? worker1 : worker2, controlWidth, cameraHeight + ImGui::GetTextLineHeightWithSpacing()))
+        saveCameraConfig(worker1, worker2);
 
     if (leftChanged)
     {
@@ -2700,6 +2772,7 @@ static int runGui()
     CameraWorker camera2(1);
     static FtdiConnection connection;
     connection.start();
+    loadCameraConfig(camera1, camera2);
     camera1.start();
     camera2.start();
     CameraReconnector cameraReconnector(camera1, camera2);
@@ -2746,14 +2819,14 @@ static int runGui()
 
         if (camera1.getLatest(frame1))
         {
-            cv::rotate(frame1, frame1, cv::ROTATE_90_COUNTERCLOCKWISE);
+            cv::rotate(frame1, frame1, camera1.rotated180() ? cv::ROTATE_90_CLOCKWISE : cv::ROTATE_90_COUNTERCLOCKWISE);
             uploadCvMat(cameraTexture1, frame1);
         }
         else if (!camera1.focusState().connected) cameraTexture1.destroy(); // unplugged: "Brak sygnału"
 
         if (camera2.getLatest(frame2))
         {
-            cv::rotate(frame2, frame2, cv::ROTATE_90_CLOCKWISE);
+            cv::rotate(frame2, frame2, camera2.rotated180() ? cv::ROTATE_90_COUNTERCLOCKWISE : cv::ROTATE_90_CLOCKWISE);
             uploadCvMat(cameraTexture2, frame2);
         }
         else if (!camera2.focusState().connected) cameraTexture2.destroy();

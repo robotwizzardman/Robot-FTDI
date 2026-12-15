@@ -1,4 +1,8 @@
 kind,axis,value
+camera_rotate180,0,1
+camera_autofocus,0,0
+camera_rotate180,1,1
+camera_autofocus,1,0
 invert,0,0
 invert,1,0
 invert,2,0

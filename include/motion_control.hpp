@@ -8,6 +8,13 @@
 #include "esp_debug_writer.hpp"
 #include <cstdio>
 #include <functional>
+#include <mutex>
+#include <vector>
+
+// config.csv is written by the motion worker and by the GUI (camera_* rows): one lock for both.
+inline std::mutex& configFileMutex() {static std::mutex m; return m;}
+// Rows of config.csv owned by the GUI; MotionControl::save() keeps them unchanged.
+inline bool guiConfigRow(const std::string& line) {return line.rfind("camera_",0)==0;}
 
 // Owned by the FTDI worker; caller serializes GUI access with its mutex.
 class MotionControl {
@@ -269,7 +276,14 @@ public:
         return value*sign(a)-(jog?espOffset(a):0.0);
     }
     void save() {
+        std::lock_guard<std::mutex> lock(configFileMutex());
+        std::vector<std::string> guiRows;
+        {
+            std::ifstream in("config.csv"); std::string line;
+            while(std::getline(in,line)) if(guiConfigRow(line)) guiRows.push_back(line);
+        }
         std::ofstream f("config.csv"); f<<"kind,axis,value\n";
+        for(const auto& row:guiRows) f<<row<<'\n';
         for(int a=0;a<16;++a) f<<"invert,"<<a<<','<<view.inverted[a]<<'\n';
         for(int a=0;a<16;++a) f<<"max_speed,"<<a<<','<<view.maxSpeed[a]<<'\n';
         for(int a=0;a<16;++a) f<<"jog_pwm,"<<a<<','<<view.jogPwm[a]<<'\n';
