@@ -32,7 +32,7 @@ inline std::string indexText(uint8_t expected,uint8_t received) {
 inline void header(EspTx& tx,uint8_t request,uint8_t sequence) {
     tx.requests=request;tx.requests_check=request^0x7f;tx.sequence=sequence;
 }
-inline double limit(int a) {return a>=14?90:a>=8?200:(a==2 || a==3)?30:25;}
+inline double limit(int a) {return a>=14?90:a>=8?200:(a==1 || a==3)?30:25;}
 inline bool active(int a) {return a!=6 && a!=7;}
 // Allowed jump between frames: factor x max_speed (config.csv) x dt.
 // Jaw pitch (neck 6-7, axes 14-15) uses potentiometers whose ADC noise needs a wider margin.

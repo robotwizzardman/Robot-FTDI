@@ -57,7 +57,7 @@ static constexpr float GUI_LIP_LIMIT       = static_cast<float>(LIP_LIMIT);  // 
 static constexpr float GUI_JAW_PITCH_LIMIT = 20.0f;  // deg; above ~24 deg the jaw linkage IK turns back
 static constexpr float GUI_JAW_SLIDE_LIMIT = 14.0f;  // drawing scale; actual travel comes from homing
 static std::array<float,2> jawTravel{};
-static int selectedDebugAxis=-1;
+static uint16_t selectedDebugAxes=0; // bit a = axis a selected; Ctrl+click selects several
 static int selectedPreset=-1;
 
 static constexpr float HANDLE_HALO_RADIUS = 22.0f;
@@ -357,6 +357,8 @@ public:
     {
         if (running_.exchange(true))
             return;
+        if (thread_.joinable())
+            thread_.join(); // a previous capture that ended by itself (camera lost)
 
         thread_ = std::thread(&CameraWorker::run, this);
     }
@@ -512,6 +514,25 @@ private:
 #else
         constexpr int backend = cv::CAP_ANY;
 #endif
+        // One capture session; a lost or missing camera ends it. CameraReconnector
+        // restarts all cameras together (as at startup) when a camera is plugged in.
+        captureSession(backend);
+    }
+
+    void markDisconnected(const char* message)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            latest_.release();
+        }
+        std::lock_guard<std::mutex> lock(focusMutex_);
+        focus_ = {};
+        focus_.error = message;
+    }
+
+    // Returns false when the camera could not be opened or was lost.
+    bool captureSession(int backend)
+    {
         CameraFocusState initial = queryFocusRange(index_);
         cv::VideoCapture camera(index_, backend);
         if (!camera.isOpened() && backend != cv::CAP_ANY)
@@ -523,10 +544,8 @@ private:
 
         if (!camera.isOpened())
         {
-            std::lock_guard<std::mutex> lock(focusMutex_);
-            focus_.error = "Kamera niedostępna";
-            running_ = false;
-            return;
+            markDisconnected("Kamera niedostępna");
+            return false;
         }
 
         camera.set(cv::CAP_PROP_FRAME_WIDTH, 640.0);
@@ -541,6 +560,7 @@ private:
         }
         updateFocus(camera, true);
         auto lastPoll = std::chrono::steady_clock::now();
+        auto lastFrame = lastPoll;
 
         while (running_)
         {
@@ -552,9 +572,17 @@ private:
 
             if (!camera.read(frame) || frame.empty())
             {
+                // No frame for 2 s: the camera was unplugged (or hung); reopen it.
+                if (now - lastFrame > std::chrono::seconds(2))
+                {
+                    camera.release();
+                    markDisconnected("Kamera odłączona");
+                    return false;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 continue;
             }
+            lastFrame = std::chrono::steady_clock::now();
 
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -565,6 +593,7 @@ private:
         }
 
         camera.release();
+        return true;
     }
 
     int index_ = 0;
@@ -577,6 +606,87 @@ private:
     int requestedAuto_ = -1;
     int requestedFocus_ = 0;
     bool focusRequested_ = false;
+};
+
+// Number of video capture devices the system lists now (DirectShow / V4L2 order = camera index).
+static int countVideoDevices()
+{
+    int count = 0;
+#ifdef _WIN32
+    ICreateDevEnum* devices = nullptr;
+    IEnumMoniker* enumeration = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_ICreateDevEnum, reinterpret_cast<void**>(&devices))))
+    {
+        if (devices->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumeration, 0) == S_OK)
+        {
+            IMoniker* moniker = nullptr;
+            while (enumeration->Next(1, &moniker, nullptr) == S_OK) { ++count; moniker->Release(); }
+            enumeration->Release();
+        }
+        devices->Release();
+    }
+#elif defined(__linux__)
+    for (int i = 0; i < 64; ++i)
+        if (::access(("/dev/video" + std::to_string(i)).c_str(), F_OK) == 0) ++count;
+#endif
+    return count;
+}
+
+// Unplugging a camera renumbers the remaining ones, so a single camera cannot simply
+// reopen its old index. When a camera is missing and a new device appears, all cameras
+// are restarted together in index order, exactly as at application start.
+class CameraReconnector
+{
+public:
+    CameraReconnector(CameraWorker& first, CameraWorker& second) : cameras_{&first, &second}
+    {
+        thread_ = std::thread(&CameraReconnector::run, this);
+    }
+    ~CameraReconnector()
+    {
+        running_ = false;
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void run()
+    {
+#ifdef _WIN32
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
+        using Clock = std::chrono::steady_clock;
+        int countAtRestart = countVideoDevices();
+        auto restartedAt = Clock::now();
+        while (running_)
+        {
+            for (int i = 0; i < 20 && running_; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50)); // check once a second
+            if (!running_) break;
+            int connected = 0;
+            for (CameraWorker* camera : cameras_) connected += camera->focusState().connected ? 1 : 0;
+            const int count = countVideoDevices();
+            if (count < countAtRestart) countAtRestart = count; // unplugged: the next plug-in counts as new
+            const bool missing = connected < int(cameras_.size());
+            const bool newDevice = count > countAtRestart;
+            // A listed device that does not open is retried at most every 10 s.
+            const bool retry = Clock::now() - restartedAt >= std::chrono::seconds(10);
+            if (missing && count > connected && (newDevice || retry))
+            {
+                for (CameraWorker* camera : cameras_) camera->stop();
+                for (CameraWorker* camera : cameras_) camera->start();
+                countAtRestart = count;
+                restartedAt = Clock::now();
+            }
+        }
+#ifdef _WIN32
+        if (SUCCEEDED(com)) CoUninitialize();
+#endif
+    }
+
+    std::array<CameraWorker*, 2> cameras_;
+    std::atomic<bool> running_{true};
+    std::thread thread_;
 };
 
 struct NamedPreset
@@ -2140,20 +2250,21 @@ static void drawDebug(FtdiConnection& connection) {
     const ImVec2 start=ImGui::GetCursorScreenPos(), size=ImGui::GetContentRegionAvail();
     bool choice=false, jogHit=false;
     ImGui::BeginDisabled(blocked);
-    const char* names[]={"Oko lewe","Oko prawe","Oko pion lewy","Oko pion prawy","Posuw lewy","Posuw prawy",
+    const char* names[]={"Oko lewe poziom","Oko lewe pion","Oko prawe poziom","Oko prawe pion","Posuw prawy","Posuw lewy",
                          "Nieuzywany 6","Nieuzywany 7","Szyja 1","Szyja 2","Szyja 3","Szyja 4","Szyja 5","Szyja 6","Szczeka lewa","Szczeka prawa"};
     if(!state.connected) ImGui::TextDisabled("Offline — wyświetlane są ostatnie dane.");
     if(ImGui::BeginTable("debug_panels",2,ImGuiTableFlags_SizingStretchSame)) {
         for(int side=0;side<2;++side) {
             ImGui::TableNextColumn();ImGui::PushID(side);
             ImGui::TextUnformatted(side==0?"Szyja i szczęka lewa":"Oczy, posuwy i szczęka prawa");
-            if(ImGui::BeginTable("axes",6,ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-                ImGui::TableSetupColumn("Odwróć",ImGuiTableColumnFlags_WidthFixed,65*uiScale());
-                ImGui::TableSetupColumn("Oś / jednostka",ImGuiTableColumnFlags_WidthStretch,1.6f);
-                ImGui::TableSetupColumn("Odczyt",ImGuiTableColumnFlags_WidthStretch,1);
-                ImGui::TableSetupColumn("Wysłane",ImGuiTableColumnFlags_WidthStretch,1);
-                ImGui::TableSetupColumn("Offset",ImGuiTableColumnFlags_WidthStretch,1);
-                ImGui::TableSetupColumn("Maks. / s",ImGuiTableColumnFlags_WidthStretch,1);
+            if(ImGui::BeginTable("axes",7,ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                ImGui::TableSetupColumn("Odwróć",ImGuiTableColumnFlags_WidthFixed,50*uiScale());
+                ImGui::TableSetupColumn("Oś / jednostka",ImGuiTableColumnFlags_WidthStretch,1.3f);
+                ImGui::TableSetupColumn("Odczyt",ImGuiTableColumnFlags_WidthStretch,0.8f);
+                ImGui::TableSetupColumn("Wysłane",ImGuiTableColumnFlags_WidthStretch,0.8f);
+                ImGui::TableSetupColumn("Offset",ImGuiTableColumnFlags_WidthStretch,0.7f);
+                ImGui::TableSetupColumn("Maks. / s",ImGuiTableColumnFlags_WidthStretch,0.6f);
+                ImGui::TableSetupColumn("Jog PWM",ImGuiTableColumnFlags_WidthStretch,0.7f);
                 ImGui::TableHeadersRow();
                 const int axes[2][7]={{8,9,10,11,12,13,14},{0,1,2,3,4,5,15}};
                 for(int a:axes[side]) {
@@ -2165,7 +2276,8 @@ static void drawDebug(FtdiConnection& connection) {
                     choice |= ImGui::IsItemHovered();ImGui::PopStyleColor();ImGui::EndDisabled();
                     ImGui::TableNextColumn();
                     const std::string axisLabel=std::string(names[a])+(a>=14?" [deg]":" [mm]");
-                    if(ImGui::Selectable(axisLabel.c_str(),selectedDebugAxis==a,0,ImVec2(0,30*uiScale()))) {selectedDebugAxis=a;choice=true;}
+                    if(ImGui::Selectable(axisLabel.c_str(),(selectedDebugAxes>>a)&1,0,ImVec2(0,30*uiScale()))) {
+                        selectedDebugAxes=ImGui::GetIO().KeyCtrl?uint16_t(selectedDebugAxes^(1u<<a)):uint16_t(1u<<a);choice=true;}
                     choice |= ImGui::IsItemHovered();
                     ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
                     float value=float(state.position[a]);
@@ -2183,6 +2295,12 @@ static void drawDebug(FtdiConnection& connection) {
                     double speed=state.maxSpeed[a];
                     ImGui::BeginDisabled(state.jogging);
                     ImGui::InputDouble("##max_speed",&speed,0,0,"%.2f",ImGuiInputTextFlags_ReadOnly);
+                    ImGui::EndDisabled();
+                    ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
+                    int jogPwm=state.jogPwm[a];
+                    ImGui::BeginDisabled(state.jogging);
+                    if(ImGui::InputInt("##jog_pwm",&jogPwm,0,0,ImGuiInputTextFlags_EnterReturnsTrue)) connection.setJogPwm(a,jogPwm);
+                    choice |= ImGui::IsItemHovered() || ImGui::IsItemActive();
                     ImGui::EndDisabled();ImGui::PopID();
                 }
                 ImGui::EndTable();
@@ -2191,10 +2309,10 @@ static void drawDebug(FtdiConnection& connection) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextWrapped("Szczęka: odczyt kąta absolutnego, komenda względem 90°. Wysłane pokazuje wartość ramki, także podczas jog. Maks. / s: tylko odczyt z config.csv.");
+    ImGui::TextWrapped("Szczęka: odczyt kąta absolutnego, komenda względem 90°. Wysłane pokazuje wartość ramki, także podczas jog. Maks. / s: tylko odczyt z config.csv. Jog PWM (0–4095): zatwierdź Enter, zapis do config.csv; każda wybrana oś jedzie z własną wartością.");
     ImGui::Spacing();
     ImGui::TextUnformatted("Jog");ImGui::SameLine();
-    ImGui::BeginDisabled(selectedDebugAxis<0 || !state.connected);
+    ImGui::BeginDisabled(!selectedDebugAxes || !state.connected);
     bool held[2]{};
     for(int n=0;n<2;++n) {
         if(n) ImGui::SameLine();
@@ -2211,6 +2329,9 @@ static void drawDebug(FtdiConnection& connection) {
         held[n]=ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
         jogHit |= ImGui::IsItemHovered();ImGui::PopStyleColor();
     }
+    static int offsetStep=1;
+    static const double offsetSteps[3]={0.1,1.0,10.0};
+    static const char* const offsetStepLabels[3]={"0,1 mm","1 mm","10 mm"};
     ImGui::SameLine(0,30*uiScale());ImGui::TextUnformatted("Offset");ImGui::SameLine();
     ImGui::BeginDisabled(state.jogging);
     for(int n=0;n<2;++n) {
@@ -2225,13 +2346,21 @@ static void drawDebug(FtdiConnection& connection) {
             ImVec2(center.x-r,center.y-direction*r*0.7f),
             ImVec2(center.x+r,center.y-direction*r*0.7f),
             ImGui::GetColorU32(ImGuiCol_Text),2*uiScale());
-        if(clicked) connection.adjustOffset(selectedDebugAxis,n==0?1:-1);
+        if(clicked) for(int a=0;a<16;++a) if((selectedDebugAxes>>a)&1) connection.adjustOffset(a,n==0?offsetSteps[offsetStep]:-offsetSteps[offsetStep]);
         jogHit |= ImGui::IsItemHovered();ImGui::PopStyleColor();
     }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
-    if(ImGui::IsMouseClicked(0) && !choice && !jogHit) selectedDebugAxis=-1;
-    connection.requestJog(selectedDebugAxis,!blocked && held[0],!blocked && held[1]);
+    // Step selection stays usable without a selected axis, offline and during jog.
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    for(int s=0;s<3;++s) {
+        ImGui::RadioButton(offsetStepLabels[s],&offsetStep,s);
+        jogHit |= ImGui::IsItemHovered();
+    }
+    ImGui::EndGroup();
+    if(ImGui::IsMouseClicked(0) && !choice && !jogHit) selectedDebugAxes=0;
+    connection.requestJog(selectedDebugAxes,!blocked && held[0],!blocked && held[1]);
     ImGui::TextWrapped("%s",state.message.c_str());
     ImGui::EndDisabled();
     if(blocked) drawMotionBlock(start,size,state.procedure?"Block - wykonywanie kalibracji":"Block - wykonywanie ruchu");
@@ -2281,7 +2410,7 @@ static void drawRootGui(
     for(int i=0;i<2;++i) jawTravel[i]=float(motion.jawRange[i]);
     static int previousTab=-1;
     int currentTab=-1;
-    auto enter=[&](int tab) {currentTab=tab;if(previousTab!=tab) {selectedDebugAxis=-1;selectedPreset=-1;connection.requestJog(-1,false,false);} };
+    auto enter=[&](int tab) {currentTab=tab;if(previousTab!=tab) {selectedDebugAxes=0;selectedPreset=-1;connection.requestJog(0,false,false);} };
     auto guarded=[&](auto draw) {
         const ImVec2 start=ImGui::GetCursorScreenPos(), size=ImGui::GetContentRegionAvail();
         ImGui::BeginDisabled(motion.procedure || motion.jogging);draw();ImGui::EndDisabled();
@@ -2573,6 +2702,7 @@ static int runGui()
     connection.start();
     camera1.start();
     camera2.start();
+    CameraReconnector cameraReconnector(camera1, camera2);
 
     PoseState pose;
     MeasuredOrientation measured;
@@ -2619,12 +2749,14 @@ static int runGui()
             cv::rotate(frame1, frame1, cv::ROTATE_90_COUNTERCLOCKWISE);
             uploadCvMat(cameraTexture1, frame1);
         }
+        else if (!camera1.focusState().connected) cameraTexture1.destroy(); // unplugged: "Brak sygnału"
 
         if (camera2.getLatest(frame2))
         {
             cv::rotate(frame2, frame2, cv::ROTATE_90_CLOCKWISE);
             uploadCvMat(cameraTexture2, frame2);
         }
+        else if (!camera2.focusState().connected) cameraTexture2.destroy();
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();

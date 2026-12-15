@@ -5,8 +5,9 @@
 % A_i = dolny punkt linki silnika i
 % B_j = fizyczny gorny zaczep j.
 %
-% Propozycja jest kandydatem:
-% wykres nie sprawdza kolizji ani rownowagi sil.
+% Osiem mapowan z dodatnim naciagiem rownowazacym w pozycji neutralnej.
+% Dotyczy oryginalnej geometrii i pieciu stopni swobody.
+% Nie oznacza sprawdzenia kolizji ani stabilnosci w calym zakresie ruchu.
 
 scriptDir = fileparts(mfilename('fullpath'));
 rootDir = fileparts(scriptDir);
@@ -15,26 +16,29 @@ source = fileread(fullfile(rootDir,'include','kinematyka.h'));
 
 A = readPoints(source,'NECK_BASE');
 B = readPoints(source,'NECK_HEAD');
+Aoriginal = A;
+Amodified = A;
+Amodified([1 2],1) = 60;
+Amodified2 = Amodified;
+Amodified2([3 4],1) = -30;
 
 %% ------------------------------------------------------------------------
 % Mapowania linek
 % -------------------------------------------------------------------------
 
 maps = [
+    1 2 5 6 3 4;
+    3 4 1 2 5 6;
+    3 4 3 4 5 6;
     1 2 3 4 5 6;
-    5 6 3 4 1 2
+    3 4 5 6 3 4;
+    3 4 5 6 1 2;
+    1 2 5 6 1 2;
+    1 2 1 2 5 6
 ];
 
-% Zamiany numerow gornych zaczepow wzgledem propozycji (wiersz 2).
-
-swap1 = [3 4 1 2 5 6]; % B2 <-> B4, B3 <-> B1
-swap2 = [4 3 2 1 5 6]; % B4 <-> B1, B3 <-> B2
-
-maps(3,:) = swap1(maps(2,:));
-maps(4,:) = swap2(maps(2,:));
-
 assert( ...
-    all(sort(maps,2) == repmat(1:6,4,1),'all'), ...
+    all(maps >= 1 & maps <= 6 & maps == fix(maps),'all'), ...
     'Niepoprawne mapowanie zaczepow.');
 
 %% ------------------------------------------------------------------------
@@ -56,6 +60,8 @@ colors = lines(6);
 
 allPoints = [
     A;
+    Amodified;
+    Amodified2;
     B;
     0 0 0;
     0 0 107
@@ -88,36 +94,78 @@ zLimits = [
 % Figure
 % -------------------------------------------------------------------------
 
+figures = gobjects(1,7);
+axesList = gobjects(1,24);
+
+for window = 1:7
+
+jointHeight = 107;
+
+if window <= 2
+    A = Aoriginal;
+    geometryLabel = 'Oryginalne punkty';
+elseif window <= 4
+    A = Amodified;
+    geometryLabel = 'A1.x = 60 mm, A2.x = 60 mm';
+elseif window <= 6
+    A = Amodified2;
+    geometryLabel = 'A1/A2.x = 60 mm, A3/A4.x = -30 mm';
+else
+    A = [10 -45 0; 62.35 36 0; 57.35 44.64 0; ...
+        -57.35 44.64 0; -62.35 36 0; -10 -45 0];
+    % Stare B sa lokalne wzgledem glowy na z=105 mm.
+    jointHeight = 105;
+    B = [23.43 -10.26 -20; 19.24 34.61 -20; ...
+        -19.24 34.61 -20; -23.43 -10.26 -20] + [0 0 jointHeight];
+    geometryLabel = 'Stary uklad: J2.z=105 mm, B.z=85 mm';
+end
+firstVariant = 4*mod(window-1,2)+1;
+
 fig = figure( ...
-    'Name','Szyja - obecne i proponowane rozpiecie', ...
+    'Name',sprintf('Szyja - %s - warianty %d-%d', ...
+        geometryLabel,firstVariant,firstVariant+3), ...
     'Color','w', ...
     'Units','normalized', ...
     'OuterPosition',[0 0 1 1]);
 
+figures(window) = fig;
+
+layoutSize = 2;
+panels = (4*window-3):(4*window);
+if window == 7
+    layoutSize = 1;
+    panels = 25;
+    fig.Name = ['Szyja - ' geometryLabel];
+    points = [A; B; 0 0 0; 0 0 jointHeight];
+    lo = min(points,[],1);
+    hi = max(points,[],1);
+    margin = max(0.08*(hi-lo),[3 3 3]);
+    xLimits = [lo(1)-margin(1),hi(1)+margin(1)];
+    yLimits = [lo(2)-margin(2),hi(2)+margin(2)];
+    zLimits = [lo(3)-margin(3),hi(3)+margin(3)];
+end
 layout = tiledlayout( ...
     fig, ...
-    2,2, ...
-    'TileSpacing','tight', ...
-    'Padding','tight');
-
-titles = {
-    'Obecnie: Ai -> Bi', ...
-    'Poprzednia propozycja', ...
-    'Propozycja + zamiany B2 <-> B4 i B3 <-> B1', ...
-    'Propozycja + zamiany B4 <-> B1 i B3 <-> B2'
-};
-
-axesList = gobjects(1,4);
+    layoutSize,layoutSize, ...
+    'TileSpacing','loose', ...
+    'Padding','loose');
 
 %% ========================================================================
 % Panele
 % ========================================================================
 
-for panel = 1:4
+for panel = panels
+    variant = mod(panel-1,8)+1;
+    map = maps(variant,:);
+    if window == 7
+        map = [1 1 2 3 4 4];
+    end
 
     ax = nexttile(layout);
 
-    axesList(panel) = ax;
+    if window <= 6
+        axesList(panel) = ax;
+    end
 
     hold(ax,'on');
 
@@ -156,7 +204,7 @@ for panel = 1:4
         ax, ...
         [0 0], ...
         [0 0], ...
-        [0 107], ...
+        [0 jointHeight], ...
         'k:', ...
         'LineWidth',1.5, ...
         'HandleVisibility','off');
@@ -165,7 +213,7 @@ for panel = 1:4
         ax, ...
         [0 0], ...
         [0 0], ...
-        [0 107], ...
+        [0 jointHeight], ...
         65, ...
         'k', ...
         'filled', ...
@@ -179,7 +227,7 @@ for panel = 1:4
 
     text( ...
         ax, ...
-        2,2,107, ...
+        2,2,jointHeight, ...
         'J2', ...
         'FontWeight','bold');
 
@@ -189,7 +237,7 @@ for panel = 1:4
 
     for i = 1:6
 
-        j = maps(panel,i);
+        j = map(i);
 
         endpoints = [
             A(i,:);
@@ -249,6 +297,9 @@ for panel = 1:4
             'FontWeight','bold', ...
             'HorizontalAlignment','center');
 
+    end
+
+    for i = 1:size(B,1)
         text( ...
             ax, ...
             B(i,1), ...
@@ -264,9 +315,14 @@ for panel = 1:4
     % Wyglad osi
     % ---------------------------------------------------------------------
 
+    rho = localCableMargin(A,B,map,jointHeight) * pi / 180; % mm/stopien
+    marginLabel = sprintf('rho = %.5f mm/%c',rho,176);
+    if isnan(rho)
+        marginLabel = 'Brak dodatniego zbilansowania / rho niewyznaczone';
+    end
     title( ...
         ax, ...
-        titles{panel}, ...
+        marginLabel, ...
         'FontSize',11, ...
         'Interpreter','none');
 
@@ -282,8 +338,7 @@ for panel = 1:4
     axis(ax,'equal');
     axis(ax,'vis3d');
 
-    % Zakres dopasowany do rzeczywistych punktow.
-    % Nie ma juz duzego pustego obszaru.
+    % Wspolny zakres i niezmienione proporcje geometrii.
 
     xlim(ax,xLimits);
     ylim(ax,yLimits);
@@ -312,12 +367,21 @@ end
 
 title( ...
     layout, ...
-    'Rozpiecie linek w pozycji neutralnej - kolory odpowiadaja silnikom');
+    sprintf('Warianty %d-%d: %s', ...
+        firstVariant,firstVariant+3,geometryLabel));
 
 subtitle( ...
     layout, ...
     ['Kwadraty: podstawa A | Kola: zaczepy B | ' ...
-     'Propozycja bez weryfikacji kolizji i naprezen']);
+     'Kryterium lokalne w zerze | Kolizje niesprawdzone']);
+
+if window == 7
+    title(layout,geometryLabel);
+end
+
+rotate3d(fig,'on');
+
+end
 
 %% ------------------------------------------------------------------------
 % Synchronizacja kamer
@@ -326,6 +390,18 @@ subtitle( ...
 % -------------------------------------------------------------------------
 
 drawnow;
+
+% Zapas miejsca w kazdym panelu, takze podczas obrotu.
+% Najpierw ustalamy skale po zakonczeniu ukladu obu okien,
+% dopiero potem laczymy kamery (linkprop kopiuje pierwsza kamere).
+viewAngles = zeros(1,numel(axesList));
+for panel = 1:numel(axesList)
+    viewAngles(panel) = axesList(panel).CameraViewAngle;
+end
+commonViewAngle = max(viewAngles) * 1.3;
+for panel = 1:numel(axesList)
+    axesList(panel).CameraViewAngle = commonViewAngle;
+end
 
 cameraLink = linkprop( ...
     axesList, ...
@@ -336,9 +412,9 @@ cameraLink = linkprop( ...
         'CameraViewAngle' ...
     });
 
-setappdata(fig,'CameraLink',cameraLink);
-
-rotate3d(fig,'on');
+for window = 1:6
+    setappdata(figures(window),'CameraLink',cameraLink);
+end
 
 %% ------------------------------------------------------------------------
 % Eksport
@@ -350,14 +426,60 @@ if ~isfolder(outputDir)
     mkdir(outputDir);
 end
 
-exportgraphics( ...
-    fig, ...
-    fullfile(outputDir,'neck_cables_comparison.png'), ...
-    'Resolution',180);
+for window = 1:7
+    exportgraphics( ...
+        figures(window), ...
+        fullfile(outputDir,sprintf('neck_cables_balanced_%d.png',window)), ...
+        'Resolution',180);
+end
 
 %% ========================================================================
 % Funkcje lokalne
 % ========================================================================
+
+function rho = localCableMargin(A,B,map,jointHeight)
+    % q = [roll dol, pitch dol, roll gora, pitch gora, yaw gora], radiany.
+    % Pochodne pelnych dlugosci 3D w pozycji zerowej.
+    % Obrot punktu: dP/dkat = os obrotu x (P - srodek obrotu).
+    joint = [0 0 jointHeight];
+    J = zeros(6,5);
+    for i = 1:6
+        a = A(i,:);
+        b = B(map(i),:);
+        L = norm(b-a);
+        direction = (b-a) / L;
+        bottom = cross(b,direction);
+        top = cross(b-joint,direction);
+        J(i,:) = [bottom(1:2), top];
+    end
+
+    % Szesc wierszy J tworzy simpleks w przestrzeni pieciu katow.
+    % Dodatnie wspolrzedne barycentryczne zera potwierdzaja zbilansowanie.
+    M = [J'; ones(1,6)];
+    rho = NaN;
+    if rank(J) < 5 || rcond(M) < 1e-12
+        warning('Geometria osobliwa: nie mozna wyznaczyc dodatniego marginesu.');
+        return;
+    end
+    tensions = M \ [zeros(5,1); 1];
+    if any(tensions <= 1e-10)
+        warning('Brak scisle dodatniego zbilansowania: rho nie wyznaczone.');
+        return;
+    end
+
+    % rho = min_{norm(u)=1} max(J*u).
+    % Gdy zero lezy wewnatrz simpleksu, jest to odleglosc do jego
+    % najblizszej sciany. Kazda sciana zawiera piec z szesciu wierszy.
+    % Normalna sciany jest kombinacja WSZYSTKICH pieciu osi, nie testem
+    % pojedynczej osi. Nie potrzeba siatki kierunkow ani toolboxa.
+    rho = Inf;
+    for omitted = 1:6
+        rows = setdiff(1:6,omitted);
+        normal = J(rows,:) \ ones(5,1);
+        distance = 1 / norm(normal);
+        rho = min(rho,distance);
+    end
+end
 
 function P = readPoints(source,name)
 

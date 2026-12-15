@@ -488,8 +488,9 @@ inline void neck_ik(RobotState& state,
         const glm::dvec3 after_top    = joint2 + R_top    * (p         - joint2);
         const glm::dvec3 after_bottom = joint1 + R_bottom * (after_top - joint1);
 
+        // Send the change from the neutral length (encoders read 0 at neutral after tensioning).
         const glm::dvec3 diff = after_bottom - glm::dvec3(base[i]);
-        state.motor_neck[i]   = glm::length(diff);
+        state.motor_neck[i]   = glm::length(diff) - glm::length(p - glm::dvec3(base[i]));
     }
 }
 
@@ -594,12 +595,14 @@ struct MotionPlanner
             // -------------------------------------------------------
 
             // ESP_EYE
+            // EYE motors as labelled on the cables: 1 left horizontal, 2 left vertical, 3 right horizontal, 4 right vertical,
+            // 5 right jaw slide, 6 left jaw slide.
             hw_state.esp2_eye.tx.motor[0] = static_cast<float>(ik_step.motor_eye_left_yaw);
-            hw_state.esp2_eye.tx.motor[1] = static_cast<float>(ik_step.motor_eye_right_yaw);
-            hw_state.esp2_eye.tx.motor[2] = static_cast<float>(ik_step.motor_eye_pitch);  // common
+            hw_state.esp2_eye.tx.motor[1] = static_cast<float>(ik_step.motor_eye_pitch);  // common
+            hw_state.esp2_eye.tx.motor[2] = static_cast<float>(ik_step.motor_eye_right_yaw);
             hw_state.esp2_eye.tx.motor[3] = static_cast<float>(ik_step.motor_eye_pitch);  // common
-            hw_state.esp2_eye.tx.motor[4] = static_cast<float>(ik_step.motor_jaw_left);
-            hw_state.esp2_eye.tx.motor[5] = static_cast<float>(ik_step.motor_jaw_right);
+            hw_state.esp2_eye.tx.motor[4] = static_cast<float>(ik_step.motor_jaw_right);
+            hw_state.esp2_eye.tx.motor[5] = static_cast<float>(ik_step.motor_jaw_left);
 
             hw_state.esp2_eye.tx.servo[0] = static_cast<float>(ik_step.servo_lip_left_up);
             hw_state.esp2_eye.tx.servo[1] = static_cast<float>(ik_step.servo_lip_left_down);

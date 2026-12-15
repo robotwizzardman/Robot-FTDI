@@ -24,6 +24,7 @@ public:
     bool diagnosticsEnabled() const { return diagnosticsEnabled_.load(); }
     void setDiagnosticsEnabled(bool enabled) { diagnosticsEnabled_.store(enabled); }
     MotionControl::View motionView() { std::lock_guard<std::mutex> lock(mutex_); return motionView_; }
+    void setJogPwm(int a,int v) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16) pendingJogPwm_[a]=std::clamp(v,0,4095);}
     void setHoming(int i,double v) {std::lock_guard<std::mutex> lock(mutex_);if(MotionControl::validHoming(i,v)) pendingHoming_[i]=v;}
     void setTensionPhaseSeconds(int phase,double value) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -43,9 +44,9 @@ public:
     void requestPose(const RobotState& pose) { std::lock_guard<std::mutex> lock(mutex_); if (motionView_.connected && !motionView_.procedure && !motionView_.jogging) pendingPose_=pose; }
     void requestHoming(MotionControl::Mode mode) { std::lock_guard<std::mutex> lock(mutex_); if (motionView_.connected && !motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingProcedure_=mode; }
     void setMaxSpeed(int a,double value) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16 && std::isfinite(value) && value>0) pendingSpeed_[a]=value;}
-    void adjustOffset(int a,int delta) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16 && !motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingOffset_[a]+=delta;}
+    void adjustOffset(int a,double delta) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16 && !motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingOffset_[a]+=delta;}
     void invertAxis(int a) { std::lock_guard<std::mutex> lock(mutex_); if (!motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingInvert_=a; }
-    void requestJog(int a, bool up, bool down) { std::lock_guard<std::mutex> lock(mutex_); pendingJogAxis_=a; pendingJogDirection_=up==down?0:(up?1:-1); jogRequestTime_=std::chrono::steady_clock::now(); }
+    void requestJog(uint16_t axes, bool up, bool down) { std::lock_guard<std::mutex> lock(mutex_); pendingJogAxes_=axes; pendingJogDirection_=up==down?0:(up?1:-1); jogRequestTime_=std::chrono::steady_clock::now(); }
     enum class State { Disconnected, Offline, Online };
     struct EspStatus {
         // Set only after the new ESP status protocol has validated a reply.
@@ -352,16 +353,17 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     for(int a=0;a<16;++a) if(pendingSpeed_[a]) {motion_.setMaxSpeed(a,*pendingSpeed_[a]);pendingSpeed_[a].reset();}
+                    for(int a=0;a<16;++a) if(pendingJogPwm_[a]) {motion_.setJogPwm(a,*pendingJogPwm_[a]);pendingJogPwm_[a].reset();}
                     for(int i=0;i<12;++i) if(pendingHoming_[i]) {motion_.setHoming(i,*pendingHoming_[i]);pendingHoming_[i].reset();}
                     for(int phase=0;phase<2;++phase) if(pendingTensionPwm_[phase]) {motion_.setTensionPwm(phase,*pendingTensionPwm_[phase]);pendingTensionPwm_[phase].reset();}
                     for(int phase=0;phase<2;++phase) if(pendingTensionPhaseSeconds_[phase]) {motion_.setTensionPhaseSeconds(phase,*pendingTensionPhaseSeconds_[phase]);pendingTensionPhaseSeconds_[phase].reset();}
                     if(pendingTensionCycles_) {motion_.setTensionCycles(*pendingTensionCycles_);pendingTensionCycles_.reset();}
-                    for(int a=0;a<16;++a) {while(pendingOffset_[a]!=0) {int d=pendingOffset_[a]>0?1:-1;motion_.adjustOffset(a,d);pendingOffset_[a]-=d;}}
+                    for(int a=0;a<16;++a) if(pendingOffset_[a]!=0) {motion_.adjustOffset(a,pendingOffset_[a]);pendingOffset_[a]=0;}
                     if(pendingInvert_>=0) {motion_.invert(pendingInvert_);pendingInvert_=-1;}
                     if(pendingPose_) {motion_.desired(*pendingPose_);pendingPose_.reset();}
                     if(pendingProcedure_!=MotionControl::Mode::Idle) {motion_.start(pendingProcedure_);pendingProcedure_=MotionControl::Mode::Idle;}
-                    if(Clock::now()-jogRequestTime_<200ms) motion_.jog(pendingJogAxis_,pendingJogDirection_==1,pendingJogDirection_==-1);
-                    else motion_.jog(pendingJogAxis_,false,false);
+                    if(Clock::now()-jogRequestTime_<200ms) motion_.jog(pendingJogAxes_,pendingJogDirection_==1,pendingJogDirection_==-1);
+                    else motion_.jog(pendingJogAxes_,false,false);
                     motionView_=motion_.view;
                 }
                 bool clear = false;
@@ -767,8 +769,10 @@ private:
     std::array<std::optional<double>,2> pendingTensionPhaseSeconds_{};
     std::optional<int> pendingTensionCycles_;
     std::array<std::optional<double>,12> pendingHoming_{};
-    std::array<int,16> pendingOffset_{};
-    int pendingInvert_=-1, pendingJogAxis_=-1, pendingJogDirection_=0;
+    std::array<std::optional<int>,16> pendingJogPwm_{};
+    std::array<double,16> pendingOffset_{};
+    int pendingInvert_=-1, pendingJogDirection_=0;
+    uint16_t pendingJogAxes_=0;
     std::chrono::steady_clock::time_point jogRequestTime_{};
     std::array<std::optional<magnetometer::AxisAlignedEllipsoid>, 3> fits_{};
     std::array<imu::OrientationFilter, 3> filters_{};

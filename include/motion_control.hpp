@@ -18,11 +18,14 @@ public:
         std::array<double,16> position{};
         std::array<std::uint64_t,16> zeroRevision{}; // GUI consumes per-axis zero events.
         std::array<double,16> maxSpeed = [] {std::array<double,16> v{};v.fill(10.0);return v;}();
+        // Jog PWM per axis (magnitude, 0..4095); each jogged axis uses its own value.
+        std::array<int,16> jogPwm = [] {std::array<int,16> v{};for(int a=0;a<16;++a) v[a]=a<8?612:(a<14?800:300);return v;}();
         std::array<double,16> offset{}; // Session-only adjustment, in logical axis units.
         std::array<float,16> sent{}; // Last successfully transferred motor[] values, in wire coordinates.
         std::array<bool,16> sentValid{}, sentJog{};
         std::array<bool,16> inverted{};
         std::array<double,2> jawRange{};
+        std::array<double,2> eyeRange{}; // horizontal travel measured by eye homing {left, right}; record only
         std::array<int,2> tensionPwm{{-800,550}};
         std::array<double,2> tensionPhaseSeconds{{0.99,0.99}}; int tensionCycles=3;
         // Eyes: forward/reverse/up PWM, horizontal/up times, travel back from the upper limit, pause, return timeout.
@@ -101,7 +104,7 @@ public:
     }
     // Procedures, jog and ZERO that involve a board which is not ready are aborted.
     bool usesBoard(int m) const {
-        if(mode==Mode::Jog) return jogAxis>=0 && jogAxis/8==m;
+        if(mode==Mode::Jog) return ((jogAxes>>(m*8)) & 0xff)!=0;
         if(mode==Mode::Eyes || mode==Mode::Jaw) return m==0;
         if(mode==Mode::Tension) return m==1;
         return false;
@@ -167,9 +170,14 @@ public:
     std::array<float,16> zeroWire{};      // value sent with the pending ZERO, ESP units
     std::array<double,16> zeroCommand{};  // the same value in command coordinates
     Clock::time_point zeroSentAt{};
-    int jogAxis=-1, jogDirection=0, stage=0;
+    uint16_t jogAxes=0; // bit a = axis a jogged (several axes jog together)
+    int jogDirection=0, stage=0;
     Clock::time_point lastJog{}, stageStart{};
     std::array<double,2> first{}, second{}, midpoint{}, pitchTarget{};
+    // EYE motors as labelled on the cables: 1 left horizontal, 2 left vertical, 3 right horizontal, 4 right vertical,
+    // 5 right jaw slide, 6 left jaw slide. Index = label - 1; pairs are {left, right}.
+    static constexpr int EYE_H[2]={0,2}, EYE_V[2]={1,3}, JAW[2]={5,4};
+    int pairAxis(int n) const {return mode==Mode::Eyes?EYE_H[n]:JAW[n];}
 
     MotionControl() {
         std::ifstream f("config.csv"); std::string line;
@@ -183,8 +191,10 @@ public:
             if(kind=="tension_time" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.tensionPhaseSeconds[axis]=value;
             if(kind=="tension_cycles" && std::isfinite(value) && value>=1 && value<=(INT_MAX-2)/2) view.tensionCycles=int(value);
             if(kind=="max_speed" && axis>=0 && axis<16 && std::isfinite(value) && value>0) view.maxSpeed[axis]=value;
+            if(kind=="jog_pwm" && axis>=0 && axis<16 && std::isfinite(value) && value>=0 && value<=4095) view.jogPwm[axis]=int(value);
             if(kind=="invert" && axis>=0 && axis<16) view.inverted[axis]=value!=0;
             if(kind=="jaw_range" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.jawRange[axis]=value;
+            if(kind=="eye_range" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.eyeRange[axis]=value;
             if(kind=="offset" && axis>=0 && axis<16 && std::isfinite(value)) view.offset[axis]=value;
         }
         (void)missing; save(); // Also persist defaults for older configurations.
@@ -258,17 +268,22 @@ public:
         // Remove that addition for PWM only; position commands already are deviations.
         return value*sign(a)-(jog?espOffset(a):0.0);
     }
-    static double duty(int a) {return a<8?612.0:(a<14?800.0:300.0);}
     void save() {
         std::ofstream f("config.csv"); f<<"kind,axis,value\n";
         for(int a=0;a<16;++a) f<<"invert,"<<a<<','<<view.inverted[a]<<'\n';
         for(int a=0;a<16;++a) f<<"max_speed,"<<a<<','<<view.maxSpeed[a]<<'\n';
+        for(int a=0;a<16;++a) f<<"jog_pwm,"<<a<<','<<view.jogPwm[a]<<'\n';
         for(int a=0;a<2;++a) f<<"jaw_range,"<<a<<','<<view.jawRange[a]<<'\n';
+        for(int a=0;a<2;++a) f<<"eye_range,"<<a<<','<<view.eyeRange[a]<<'\n';
         for(int i=0;i<12;++i) f<<"homing,"<<i<<','<<view.homing[i]<<'\n';
         for(int i=0;i<2;++i) {f<<"tension_pwm,"<<i<<','<<view.tensionPwm[i]<<'\n';f<<"tension_time,"<<i<<','<<view.tensionPhaseSeconds[i]<<'\n';}
         f<<"tension_cycles,0,"<<view.tensionCycles<<'\n';
         for(int a=0;a<16;++a) f<<"offset,"<<a<<','<<view.offset[a]<<'\n';
         f.flush(); if(!f) view.message="Blad zapisu config.csv";
+    }
+    void setJogPwm(int a, int value) {
+        if(busy() || a<0 || a>=16 || value<0 || value>4095) return;
+        view.jogPwm[a]=value;save();
     }
     void setMaxSpeed(int a, double value) {
         if(busy() || a<0 || a>=16 || !std::isfinite(value) || value<=0) return;
@@ -289,15 +304,17 @@ public:
         }
         return done;
     }
-    void adjustOffset(int a, int delta) {
-        if(busy() || a<0 || a>=16 || (delta!=1 && delta!=-1)) return;
-        const double next=view.offset[a]+delta;
+    void adjustOffset(int a, double delta) {
+        if(busy() || a<0 || a>=16 || !std::isfinite(delta) || delta==0) return;
+        // Steps are 0.1 / 1 / 10: keep the offset on the 0.1 grid (no float drift in config.csv).
+        const double next=std::round((view.offset[a]+delta)*10.0)/10.0;
+        const double change=next-view.offset[a];
         // Operator trim applies to every axis independently of homing travel limits.
         view.offset[a]=next;
         save(); // the offset is kept in config.csv
         if(initialized && view.connected && esp_safety::active(a)) {
             target=command;
-            target[a]+=delta;
+            target[a]+=change;
             used.fill(false);
             used[a]=true;
             mode=Mode::Move;
@@ -312,14 +329,14 @@ public:
         command[a]=-command[a];
         target[a]=-target[a];
         origin[a]=-origin[a];
-        if(a==4 || a==5) view.jawRange[a-4]=0;
+        if(a==JAW[0] || a==JAW[1]) view.jawRange[a==JAW[0]?0:1]=0;
         save();
     }
-    void jog(int a, bool forward, bool backward) {
+    void jog(uint16_t axes, bool forward, bool backward) {
         if(mode!=Mode::Idle && mode!=Mode::Jog) return;
-        jogAxis=a; jogDirection=(forward==backward)?0:(forward?1:-1);
+        jogAxes=axes; jogDirection=(forward==backward)?0:(forward?1:-1);
         lastJog=Clock::now();
-        if(view.connected && a>=0 && a<16 && jogDirection) mode=Mode::Jog;
+        if(view.connected && axes && jogDirection) mode=Mode::Jog;
     }
     void start(Mode m) {
         if(busy() || !view.connected) return;
@@ -330,16 +347,16 @@ public:
         if(mode!=Mode::Idle && mode!=Mode::Move) return false;
         if(!initialized) {view.message="Najpierw polacz ESP"; return false;}
         if(pose.jaw.slide_left<0 || pose.jaw.slide_right<0 ||
-           pose.jaw.slide_left+view.offset[4]<0 || pose.jaw.slide_right+view.offset[5]<0 ||
-           pose.jaw.slide_left+view.offset[4]>view.jawRange[0] || pose.jaw.slide_right+view.offset[5]>view.jawRange[1]) {
+           pose.jaw.slide_left+view.offset[JAW[0]]<0 || pose.jaw.slide_right+view.offset[JAW[1]]<0 ||
+           pose.jaw.slide_left+view.offset[JAW[0]]>view.jawRange[0] || pose.jaw.slide_right+view.offset[JAW[1]]>view.jawRange[1]) {
             view.message="Slide poza zakresem; wykonaj homing szczeki"; return false;
         }
         neck_ik(pose,kin.base_,kin.head_); jaw_ik(pose); eye_ik(pose,kin); mouth_ik(pose);
         if(!pose.jaw_reachable || !pose.mouth_reachable) {view.message="Pozycja poza zakresem IK";return false;}
         auto next=command;
-        next[0]=pose.motor_eye_left_yaw; next[1]=pose.motor_eye_right_yaw;
-        next[2]=next[3]=pose.motor_eye_pitch;
-        next[4]=pose.motor_jaw_left; next[5]=pose.motor_jaw_right;
+        next[EYE_H[0]]=pose.motor_eye_left_yaw; next[EYE_H[1]]=pose.motor_eye_right_yaw;
+        next[EYE_V[0]]=next[EYE_V[1]]=pose.motor_eye_pitch;
+        next[JAW[0]]=pose.motor_jaw_left; next[JAW[1]]=pose.motor_jaw_right;
         for(int n=0;n<6;++n) next[8+n]=pose.motor_neck[n];
         next[14]=next[15]=pose.servo_jaw_pitch;
         // Offset changes the destination, never the already scheduled output.
@@ -407,8 +424,8 @@ public:
             finalMove=advanceGroups(values);
         } else if(mode==Mode::Jog) {
             const bool held=jogDirection && now-lastJog<std::chrono::milliseconds(250);
-            if(held && jogAxis>=0) {jogMask[jogAxis]=true;values[jogAxis]=duty(jogAxis)*jogDirection;}
-            else if(jogAxis>=0) {jogMask[jogAxis]=true;values[jogAxis]=0;finish=true;}
+            for(int a=0;a<16;++a) if(jogAxes & (1u<<a)) {jogMask[a]=true;values[a]=held?double(view.jogPwm[a])*jogDirection:0;}
+            if(!held) finish=true;
         } else if(view.procedure && !procedureZero) {
             const double seconds=std::chrono::duration<double>(now-stageStart).count();
             if(mode==Mode::Tension) {
@@ -422,9 +439,8 @@ public:
                 }
                 if(stage==phases+2) finish=true; // Clear ZERO while holding zero PWM.
             } else {
-                const int begin=mode==Mode::Eyes?0:4;
-                for(int a=begin;a<begin+2;++a) {
-                    const int i=a-begin;
+                for(int i=0;i<2;++i) {
+                    const int a=pairAxis(i);
                     if(stage==0 || stage==2) {jogMask[a]=true;values[a]=view.homing[(mode==Mode::Eyes?0:8)+(stage==0?0:1)];}
                     if(stage==1 || stage==3) {jogMask[a]=true;values[a]=0;}
                     if(stage==4 && mode==Mode::Eyes) values[a]=midpoint[i];
@@ -438,19 +454,20 @@ public:
                 if(stage==4 && mode==Mode::Jaw) nextStage=true;
                 if(stage==4 && mode==Mode::Eyes) {
                     bool at=true;
-                    for(int a=begin;a<begin+2;++a) at &= std::abs(measuredCommand(a)-values[a])<0.05;
+                    for(int i=0;i<2;++i) {const int a=pairAxis(i);at &= std::abs(measuredCommand(a)-values[a])<0.05;}
                     if(at) nextStage=true;
                     else if(seconds>view.homing[7]) {stopBoard(0,"Homing: brak dojazdu do srodka");ready[0]=false;}
                 }
                 if(stage==5) {if(mode==Mode::Eyes) nextStage=true;else finish=true;}
                 if(mode==Mode::Eyes && stage>=6) {
-                    if(stage==6 || stage==7) for(int a=2;a<=3;++a) {jogMask[a]=true;values[a]=stage==6?view.homing[2]:0;}
+                    if(stage==6 || stage==7) for(int a:EYE_V) {jogMask[a]=true;values[a]=stage==6?view.homing[2]:0;}
                     if(stage==6 && seconds>=view.homing[4]) nextStage=true;
                     if(stage==7 && seconds>=view.homing[6]) nextStage=true;
                     if(stage==8) {
                         bool at=true;
-                        for(int a=2;a<=3;++a) {
-                            values[a]=pitchTarget[a-2];
+                        for(int n=0;n<2;++n) {
+                            const int a=EYE_V[n];
+                            values[a]=pitchTarget[n];
                             at &= std::abs(measuredCommand(a)-values[a])<0.05;
                         }
                         if(at) nextStage=true;
@@ -459,10 +476,10 @@ public:
                         }
                     }
                     if(stage==9 || stage==10 || stage==11)
-                        for(int a=2;a<=3;++a) {jogMask[a]=true;values[a]=0;}
+                        for(int a:EYE_V) {jogMask[a]=true;values[a]=0;}
                     if(stage==9 && seconds>=view.homing[6]) nextStage=true;
                     if(stage==10) {
-                        for(int a=2;a<=3;++a) zeroMask[a]=true;
+                        for(int a:EYE_V) zeroMask[a]=true;
                         nextStage=true;
                     }
                     if(stage==11) finish=true;
@@ -587,15 +604,14 @@ public:
         if(finalMove) mode=Mode::Idle;
         if(resumeMove && mode==Mode::Idle) mode=Mode::Move;
         if(nextStage) {
-            int begin=mode==Mode::Eyes?0:4;
             if(mode==Mode::Eyes && stage==7)
                 // Back off from the upper limit, opposite to the homing JOG direction.
-                for(int n=0;n<2;++n) pitchTarget[n]=measuredCommand(2+n)-(view.homing[2]<0?-1.0:1.0)*view.homing[5];
-            if(stage==1 && mode!=Mode::Tension) for(int n=0;n<2;++n) first[n]=measuredCommand(begin+n);
+                for(int n=0;n<2;++n) pitchTarget[n]=measuredCommand(EYE_V[n])-(view.homing[2]<0?-1.0:1.0)*view.homing[5];
+            if(stage==1 && mode!=Mode::Tension) for(int n=0;n<2;++n) first[n]=measuredCommand(pairAxis(n));
             if(stage==3 && mode!=Mode::Tension) {
                 bool valid=true;
                 for(int n=0;n<2;++n) {
-                    second[n]=measuredCommand(begin+n);midpoint[n]=(first[n]+second[n])/2;
+                    second[n]=measuredCommand(pairAxis(n));midpoint[n]=(first[n]+second[n])/2;
                     valid &= first[n]-second[n]>0.05;
                 }
                 if(!valid) {stopBoard(0,"Homing: niepoprawny zakres");return true;}
@@ -604,7 +620,8 @@ public:
         }
         if(finish) {
             if(mode==Mode::Jaw) {for(int n=0;n<2;++n) view.jawRange[n]=std::abs(first[n]-second[n]);save();}
-            if(mode==Mode::Eyes) {kin.yaw_centre_left=kin.yaw_centre_right=0;kin.pitch_lower=0;}
+            if(mode==Mode::Eyes) {for(int n=0;n<2;++n) view.eyeRange[n]=std::abs(first[n]-second[n]);save();
+                kin.yaw_centre_left=kin.yaw_centre_right=0;kin.pitch_lower=0;}
             mode=Mode::Idle;view.message="Zakonczono";
         }
         view.moving=mode==Mode::Move;view.jogging=mode==Mode::Jog;
