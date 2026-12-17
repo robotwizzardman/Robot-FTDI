@@ -52,11 +52,10 @@ static constexpr float PI_F = 3.14159265358979323846f;
 
 // GUI-side limits mirrored from the current kinematics.
 static constexpr float GUI_NECK_LIMIT      = 30.0f;  // deg
-static constexpr float GUI_EYE_LIMIT       = 25.0f;  // deg
+static constexpr float GUI_EYE_LIMIT       = float(EYE_INPUT_LIMIT);  // scaled to the measured travel
 static constexpr float GUI_LIP_LIMIT       = static_cast<float>(LIP_LIMIT);  // deg
 static constexpr float GUI_JAW_PITCH_LIMIT = 20.0f;  // deg; above ~24 deg the jaw linkage IK turns back
-static constexpr float GUI_JAW_SLIDE_LIMIT = 14.0f;  // drawing scale; actual travel comes from homing
-static std::array<float,2> jawTravel{};
+static constexpr float GUI_JAW_SLIDE_LIMIT = float(JAW_SLIDE_INPUT_LIMIT);  // scaled to the measured travel
 static uint16_t selectedDebugAxes=0; // bit a = axis a selected; Ctrl+click selects several
 static int selectedPreset=-1;
 
@@ -143,10 +142,9 @@ static void constrainPose(PoseState& pose, bool applyTravel = true)
     pose.jaw_pitch=std::clamp(finite(pose.jaw_pitch),-GUI_JAW_PITCH_LIMIT,GUI_JAW_PITCH_LIMIT);
     pose.jaw_slide_left=std::max(0.0f,finite(pose.jaw_slide_left));
     pose.jaw_slide_right=std::max(0.0f,finite(pose.jaw_slide_right));
-    if(applyTravel) {
-        pose.jaw_slide_left=std::min(pose.jaw_slide_left,jawTravel[0]);
-        pose.jaw_slide_right=std::min(pose.jaw_slide_right,jawTravel[1]);
-    }
+    (void)applyTravel; // slide is scaled to the measured travel in MotionControl, not clipped here
+    pose.jaw_slide_left=std::min(pose.jaw_slide_left,GUI_JAW_SLIDE_LIMIT);
+    pose.jaw_slide_right=std::min(pose.jaw_slide_right,GUI_JAW_SLIDE_LIMIT);
 }
 
 struct MeasuredOrientation
@@ -1509,9 +1507,8 @@ static void drawJawOverlay(PoseState& pose, const ImageCanvasResult& canvas, int
     if (activeHandle == 0 && w > 0.0f)
     {
         const float value = std::clamp((slideBase.x - mouse.x) / (w * 0.18f), 0.0f, 1.0f) * GUI_JAW_SLIDE_LIMIT;
-        const float bounded=std::min(value,sideMode==0?std::min(jawTravel[0],jawTravel[1]):jawTravel[sideMode==1?0:1]);
-        if (sideMode != 2) pose.jaw_slide_left = bounded;
-        if (sideMode != 1) pose.jaw_slide_right = bounded;
+        if (sideMode != 2) pose.jaw_slide_left = value;
+        if (sideMode != 1) pose.jaw_slide_right = value;
     }
     if (activeHandle == 1)
         pose.jaw_pitch = std::clamp((std::atan2(mouse.y - pivot.y, mouse.x - pivot.x) - 2.25f) / 0.6f, -1.0f, 1.0f) * GUI_JAW_PITCH_LIMIT;
@@ -1634,7 +1631,7 @@ static void drawFaceTab(PoseState& pose, const GLTexture& faceTexture, const GLT
             ImVec2(ImGui::GetContentRegionAvail().x, imageHeight - 45.0f * scale), "Brak assets/images/jaw_sideways.PNG");
         drawJawOverlay(pose, jawCanvas, sideMode, jawHandle);
         ImGui::TextUnformatted("Sterowanie:"); ImGui::SameLine();
-        if (ImGui::RadioButton("oba", sideMode == 0)) {sideMode = 0;pose.jaw_slide_right=pose.jaw_slide_left=std::min(pose.jaw_slide_left,std::min(jawTravel[0],jawTravel[1]));}
+        if (ImGui::RadioButton("oba", sideMode == 0)) {sideMode = 0;pose.jaw_slide_right=pose.jaw_slide_left;}
         ImGui::SameLine();
         if (ImGui::RadioButton("lewy", sideMode == 1)) sideMode = 1;
         ImGui::SameLine();
@@ -1654,14 +1651,14 @@ static void drawFaceTab(PoseState& pose, const GLTexture& faceTexture, const GLT
             ImGui::SetNextItemWidth(-1);
             ImGui::BeginDisabled(sideMode == 2);
             const float oldLeft = pose.jaw_slide_left;
-            inputFloatClamped("##jaw_slide_left", pose.jaw_slide_left, 0, sideMode==0?std::min(jawTravel[0],jawTravel[1]):jawTravel[0]);
+            inputFloatClamped("##jaw_slide_left", pose.jaw_slide_left, 0, GUI_JAW_SLIDE_LIMIT);
             if (sideMode == 0 && oldLeft != pose.jaw_slide_left) pose.jaw_slide_right = pose.jaw_slide_left;
             ImGui::EndDisabled();
             ImGui::TableNextColumn(); ImGui::TextUnformatted("Slide prawy [mm]");
             ImGui::SetNextItemWidth(-1);
             ImGui::BeginDisabled(sideMode == 1);
             const float oldRight = pose.jaw_slide_right;
-            inputFloatClamped("##jaw_slide_right", pose.jaw_slide_right, 0, sideMode==0?std::min(jawTravel[0],jawTravel[1]):jawTravel[1]);
+            inputFloatClamped("##jaw_slide_right", pose.jaw_slide_right, 0, GUI_JAW_SLIDE_LIMIT);
             if (sideMode == 0 && oldRight != pose.jaw_slide_right) pose.jaw_slide_left = pose.jaw_slide_right;
             ImGui::EndDisabled();
             ImGui::EndTable();
@@ -2338,7 +2335,7 @@ static void drawDebug(FtdiConnection& connection) {
                 ImGui::TableSetupColumn("Maks. / s",ImGuiTableColumnFlags_WidthStretch,0.6f);
                 ImGui::TableSetupColumn("Jog PWM",ImGuiTableColumnFlags_WidthStretch,0.7f);
                 ImGui::TableHeadersRow();
-                const int axes[2][7]={{8,9,10,11,12,13,14},{0,1,2,3,4,5,15}};
+                const int axes[2][7]={{8,9,10,11,12,13,14},{1,3,0,2,4,5,15}};
                 for(int a:axes[side]) {
                     ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::PushID(a);
                     bool inverted=state.inverted[a];
@@ -2357,16 +2354,20 @@ static void drawDebug(FtdiConnection& connection) {
                     ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
                     float sent=state.sent[a];
                     ImGui::BeginDisabled(!state.connected || !state.sentValid[a]);
+                    // JOG frame: the value is PWM, shown in yellow.
+                    const bool sentJog=state.sentValid[a] && state.sentJog[a];
+                    if(sentJog) ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1.0f,0.85f,0.1f,1.0f));
                     ImGui::InputFloat("##sent",&sent,0,0,"%.3f",ImGuiInputTextFlags_ReadOnly);
+                    if(sentJog) ImGui::PopStyleColor();
                     ImGui::EndDisabled();
-                    if(state.sentValid[a] && state.sentJog[a]) ImGui::TextUnformatted("JOG / PWM");
                     ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
                     float offset=float(state.offset[a]);
                     ImGui::InputFloat("##offset",&offset,0,0,"%.1f",ImGuiInputTextFlags_ReadOnly);
                     ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
                     double speed=state.maxSpeed[a];
                     ImGui::BeginDisabled(state.jogging);
-                    ImGui::InputDouble("##max_speed",&speed,0,0,"%.2f",ImGuiInputTextFlags_ReadOnly);
+                    if(ImGui::InputDouble("##max_speed",&speed,0,0,"%.2f",ImGuiInputTextFlags_EnterReturnsTrue)) connection.setMaxSpeed(a,speed);
+                    choice |= ImGui::IsItemHovered() || ImGui::IsItemActive();
                     ImGui::EndDisabled();
                     ImGui::TableNextColumn();ImGui::SetNextItemWidth(-1);
                     int jogPwm=state.jogPwm[a];
@@ -2381,7 +2382,7 @@ static void drawDebug(FtdiConnection& connection) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextWrapped("Szczęka: odczyt kąta absolutnego, komenda względem 90°. Wysłane pokazuje wartość ramki, także podczas jog. Maks. / s: tylko odczyt z config.csv. Jog PWM (0–4095): zatwierdź Enter, zapis do config.csv; każda wybrana oś jedzie z własną wartością.");
+    ImGui::TextWrapped("Szczęka: odczyt kąta absolutnego, komenda względem 90°. Wysłane pokazuje wartość ramki; żółta = jog (PWM). Maks. / s (> 0): zatwierdź Enter, zapis do config.csv. Jog PWM (0–4095): zatwierdź Enter, zapis do config.csv; każda wybrana oś jedzie z własną wartością.");
     ImGui::Spacing();
     ImGui::TextUnformatted("Jog");ImGui::SameLine();
     ImGui::BeginDisabled(!selectedDebugAxes || !state.connected);
@@ -2479,7 +2480,6 @@ static void drawRootGui(
 
 
     const auto motion=connection.motionView();
-    for(int i=0;i<2;++i) jawTravel[i]=float(motion.jawRange[i]);
     static int previousTab=-1;
     int currentTab=-1;
     auto enter=[&](int tab) {currentTab=tab;if(previousTab!=tab) {selectedDebugAxes=0;selectedPreset=-1;connection.requestJog(0,false,false);} };

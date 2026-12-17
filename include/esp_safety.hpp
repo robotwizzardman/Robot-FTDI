@@ -2,6 +2,7 @@
 #include "shared_state.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 // PC half of the safety protocol. Requires matching ESP firmware.
@@ -36,6 +37,11 @@ inline double limit(int a) {return a>=14?90:a>=8?200:(a==1 || a==3)?30:25;}
 inline bool active(int a) {return a!=6 && a!=7;}
 // Allowed jump between frames: factor x max_speed (config.csv) x dt.
 // Jaw pitch (neck 6-7, axes 14-15) uses potentiometers whose ADC noise needs a wider margin.
+inline std::string jumpText(double from,double to,double allowed) {
+    char text[96];
+    std::snprintf(text,sizeof(text),", skok %.3f (z %.3f na %.3f), dozwolony %.3f",std::abs(to-from),from,to,allowed);
+    return text;
+}
 inline double jumpFactor(int a) {return a==14 || a==15 ? 100.0 : 3.0;}
 // Jaw pitch potentiometer readings (deg, 90 = centre): allowed range instead of a jump check.
 constexpr double potentiometerMin=10.0, potentiometerMax=170.0;
@@ -148,8 +154,9 @@ struct Link {
             }
             if(!jog && !zero && commandValid[n]) {
                 const double dt=std::chrono::duration<double>(now-lastTx).count();
-                if(std::abs(v-previousCommand[n])>jumpFactor(a)*speed[a]*dt+1e-5) {
-                    fail("Nadmierny skok polecenia: motor "+std::to_string(n));return false;
+                const double allowed=jumpFactor(a)*speed[a]*dt;
+                if(std::abs(v-previousCommand[n])>allowed+1e-5) {
+                    fail("Nadmierny skok polecenia: motor "+std::to_string(n)+jumpText(previousCommand[n],v,allowed));return false;
                 }
             }
         }
@@ -192,11 +199,15 @@ struct Link {
                 continue;
             }
             if(!std::isfinite(v) || std::abs(v)>limit(a)) {
-                positionSuspect=true;fail("Nieprawidlowy odczyt pozycji: motor "+std::to_string(n));return Reply::Failed;
+                positionSuspect=true;char detail[80];
+                std::snprintf(detail,sizeof(detail),", odczyt %.3f, dozwolony zakres +/-%.3f",v,limit(a));
+                fail("Nieprawidlowy odczyt pozycji: motor "+std::to_string(n)+detail+
+                     ((a==1 || a==3)?" - zeslizgniecie z zebatki":""));return Reply::Failed;
             }
+            const double allowed=jumpFactor(a)*speed[a]*dt;
             if(positionValid[n] && !zeroPending[n] && !(tx.cmd_zero&(1u<<n)) &&
-               std::abs(v-previousPosition[n])>jumpFactor(a)*speed[a]*dt+1e-5) {
-                positionSuspect=true;fail("Nadmierny skok odczytu: motor "+std::to_string(n));return Reply::Failed;
+               std::abs(v-previousPosition[n])>allowed+1e-5) {
+                positionSuspect=true;fail("Nadmierny skok odczytu: motor "+std::to_string(n)+jumpText(previousPosition[n],v,allowed));return Reply::Failed;
             }
             positions[n]=v;
         }
