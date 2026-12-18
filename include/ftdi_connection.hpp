@@ -46,6 +46,9 @@ public:
     void setMaxSpeed(int a,double value) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16 && std::isfinite(value) && value>0) pendingSpeed_[a]=value;}
     void adjustOffset(int a,double delta) {std::lock_guard<std::mutex> lock(mutex_);if(a>=0 && a<16 && !motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingOffset_[a]+=delta;}
     void invertAxis(int a) { std::lock_guard<std::mutex> lock(mutex_); if (!motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingInvert_=a; }
+    void requestManualEyes() { std::lock_guard<std::mutex> lock(mutex_); if (motionView_.connected && !motionView_.procedure && !motionView_.moving && !motionView_.jogging) pendingManualStart_=true; }
+    void manualNext() { std::lock_guard<std::mutex> lock(mutex_); pendingManualNext_=true; }
+    void cancelManual() { std::lock_guard<std::mutex> lock(mutex_); pendingManualCancel_=true; }
     void requestJog(uint16_t axes, bool up, bool down) { std::lock_guard<std::mutex> lock(mutex_); pendingJogAxes_=axes; pendingJogDirection_=up==down?0:(up?1:-1); jogRequestTime_=std::chrono::steady_clock::now(); }
     enum class State { Disconnected, Offline, Online };
     struct EspStatus {
@@ -364,6 +367,10 @@ private:
                     if(pendingProcedure_!=MotionControl::Mode::Idle) {motion_.start(pendingProcedure_);pendingProcedure_=MotionControl::Mode::Idle;}
                     if(Clock::now()-jogRequestTime_<200ms) motion_.jog(pendingJogAxes_,pendingJogDirection_==1,pendingJogDirection_==-1);
                     else motion_.jog(pendingJogAxes_,false,false);
+                    if(pendingManualStart_) {motion_.startManualEyes();pendingManualStart_=false;}
+                    if(pendingManualCancel_) {motion_.cancelManual();pendingManualCancel_=false;pendingManualNext_=false;}
+                    if(pendingManualNext_) {motion_.manualNext();pendingManualNext_=false;}
+                    motion_.manualJog(pendingJogAxes_,Clock::now()-jogRequestTime_<200ms?pendingJogDirection_:0);
                     motionView_=motion_.view;
                 }
                 bool clear = false;
@@ -764,6 +771,7 @@ private:
     MotionControl::View motionView_=motion_.view;
     std::optional<RobotState> pendingPose_;
     MotionControl::Mode pendingProcedure_=MotionControl::Mode::Idle;
+    bool pendingManualStart_=false, pendingManualNext_=false, pendingManualCancel_=false;
     std::array<std::optional<double>,16> pendingSpeed_{};
     std::array<std::optional<int>,2> pendingTensionPwm_{};
     std::array<std::optional<double>,2> pendingTensionPhaseSeconds_{};

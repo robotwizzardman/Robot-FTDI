@@ -24,7 +24,7 @@ constexpr double JAW_SLIDE_INPUT_LIMIT=14.0; // jaw slide: 0..this = full measur
 class MotionControl {
 public:
     using Clock = std::chrono::steady_clock;
-    enum class Mode { Idle, Move, Jog, Eyes, Jaw, Tension };
+    enum class Mode { Idle, Move, Jog, Eyes, Jaw, Tension, EyesManual };
     struct View {
         std::array<double,16> position{};
         std::array<std::uint64_t,16> zeroRevision{}; // GUI consumes per-axis zero events.
@@ -37,6 +37,7 @@ public:
         std::array<bool,16> inverted{};
         std::array<double,2> jawRange{};
         std::array<double,2> eyeRange{}; // horizontal travel measured by eye homing {left, right}
+        std::array<double,2> eyeVRange{}; // vertical travel {left, right}: manual homing measured, automatic 2 x back-off
         // Distance kept from each end of the scaled travel: {eye horizontal, eye vertical, jaw slide}.
         std::array<double,3> rangeMargin{{0.5,0.5,0.5}};
         std::array<int,2> tensionPwm{{-800,550}};
@@ -45,6 +46,7 @@ public:
         // Jaw: forward/reverse PWM, travel time, pause.
         std::array<double,12> homing{{750,-750,-750,4,4,30,1,4,612,-612,4,1}};
         bool connected=false, moving=false, procedure=false, jogging=false;
+        bool manualEyes=false; int stage=0; // manual eye homing running, current procedure stage
         std::string message;
     };
     View view;
@@ -103,22 +105,16 @@ public:
         debugSink(r);
     }
     // Encoder positions are lost when an ESP restarts. Motors are self-braking and the relay
-    // is off meanwhile, so the last readings are restored with ZERO after synchronization -
-    // unless a position reading of that board was found invalid.
+    // is off meanwhile, so the last readings are restored with ZERO after synchronization,
+    // after any error: a stop by the PC keeps the readings at that moment, an error reported
+    // by the ESP or a rejected reading keeps the last accepted readings before it.
     std::array<float,16> lastRaw{};       // last encoder readings, ESP units
     std::array<bool,2> lastRawValid{}, restoreOnInit{};
-    void planRestore(int m) {
-        const auto& link=espLinks[m];
-        // A failed position reading makes the stored positions of that board unreliable.
-        if((link.errors & 0x10) || link.positionSuspect) {
-            if(lastRawValid[m]) {lastRawValid[m]=false;positionsForce=true;}
-        }
-        restoreOnInit[m]=lastRawValid[m];
-    }
+    void planRestore(int m) {restoreOnInit[m]=lastRawValid[m];}
     // Procedures, jog and ZERO that involve a board which is not ready are aborted.
     bool usesBoard(int m) const {
         if(mode==Mode::Jog) return ((jogAxes>>(m*8)) & 0xff)!=0;
-        if(mode==Mode::Eyes || mode==Mode::Jaw) return m==0;
+        if(mode==Mode::Eyes || mode==Mode::Jaw || mode==Mode::EyesManual) return m==0;
         if(mode==Mode::Tension) return m==1;
         return false;
     }
@@ -147,8 +143,7 @@ public:
     // RELAY_OFF goes with the board's control frame in the next cycle.
     void stopBoard(int m,const std::string& reason) {
         espLinks[m].fail(reason); // keeps the first reason
-        // Positions are saved at once; after a failed position reading they are not restored.
-        if((espLinks[m].errors & 0x10) || espLinks[m].positionSuspect) lastRawValid[m]=false;
+        // Positions (last accepted readings) are saved at once and restored after the reset.
         positionsForce=true;
         debugNote(m,"stop plytki: "+reason+" -> RELAY_OFF w nastepnym cyklu");
         releaseBoard(m,"Przerwano: blad ESP");
@@ -187,6 +182,10 @@ public:
     int jogDirection=0, stage=0;
     Clock::time_point lastJog{}, stageStart{};
     std::optional<Clock::time_point> jogReleased; // jog released, PWM 0 settle in progress
+    // Manual eye homing: the user jogs to each end and confirms with "next".
+    bool manualNextRequest=false;
+    uint16_t manualAxes=0; int manualDirection=0; Clock::time_point manualJogAt{};
+    std::array<double,2> top{}, bottom{}, verticalMid{};
     std::array<double,2> first{}, second{}, midpoint{}, pitchTarget{};
     // EYE motors as labelled on the cables: 1 left horizontal, 2 left vertical, 3 right horizontal, 4 right vertical,
     // 5 right jaw slide, 6 left jaw slide. Index = label - 1; pairs are {left, right}.
@@ -209,6 +208,7 @@ public:
             if(kind=="invert" && axis>=0 && axis<16) view.inverted[axis]=value!=0;
             if(kind=="jaw_range" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.jawRange[axis]=value;
             if(kind=="eye_range" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.eyeRange[axis]=value;
+            if(kind=="eye_v_range" && axis>=0 && axis<2 && std::isfinite(value) && value>0) view.eyeVRange[axis]=value;
             if(kind=="range_margin" && axis>=0 && axis<3 && std::isfinite(value) && value>=0) view.rangeMargin[axis]=value;
             if(kind=="offset" && axis>=0 && axis<16 && std::isfinite(value)) view.offset[axis]=value;
         }
@@ -297,6 +297,7 @@ public:
         for(int a=0;a<16;++a) f<<"jog_pwm,"<<a<<','<<view.jogPwm[a]<<'\n';
         for(int a=0;a<2;++a) f<<"jaw_range,"<<a<<','<<view.jawRange[a]<<'\n';
         for(int a=0;a<2;++a) f<<"eye_range,"<<a<<','<<view.eyeRange[a]<<'\n';
+        for(int a=0;a<2;++a) f<<"eye_v_range,"<<a<<','<<view.eyeVRange[a]<<'\n';
         for(int a=0;a<3;++a) f<<"range_margin,"<<a<<','<<view.rangeMargin[a]<<'\n';
         for(int i=0;i<12;++i) f<<"homing,"<<i<<','<<view.homing[i]<<'\n';
         for(int i=0;i<2;++i) {f<<"tension_pwm,"<<i<<','<<view.tensionPwm[i]<<'\n';f<<"tension_time,"<<i<<','<<view.tensionPhaseSeconds[i]<<'\n';}
@@ -366,6 +367,21 @@ public:
         mode=m; stage=0; stageStart=Clock::now();
         view.procedure=true; view.message="Kalibracja w toku";
     }
+    void startManualEyes() {
+        if(busy() || !view.connected) return;
+        start(Mode::EyesManual); manualNextRequest=false; manualDirection=0; manualAxes=0;
+        view.message="Homing reczny oczu";
+    }
+    // Axes outside the current step are ignored (stages 0 / 7: horizontal, 1 / 2: vertical).
+    void manualJog(uint16_t axes,int direction) {
+        if(mode!=Mode::EyesManual) return;
+        manualAxes=axes; manualDirection=direction; if(direction) manualJogAt=Clock::now();
+    }
+    void manualNext() {if(mode==Mode::EyesManual) manualNextRequest=true;}
+    void cancelManual() {
+        if(mode!=Mode::EyesManual) return;
+        mode=Mode::Idle; view.procedure=false; view.message="Homing reczny przerwany";
+    }
     bool desired(RobotState pose) {
         if(mode!=Mode::Idle && mode!=Mode::Move) return false;
         if(!initialized) {view.message="Najpierw polacz ESP"; return false;}
@@ -378,10 +394,15 @@ public:
             if(yaw!=0 && half<=0) {view.message="Brak zakresu poziomu oczu; wykonaj homing oczu"; return false;}
             eyeH[n]=std::clamp(yaw/EYE_INPUT_LIMIT,-1.0,1.0)*std::max(0.0,half);
         }
-        // Eye vertical: +/-EYE_INPUT_LIMIT -> +/-(homing back-off from the upper limit - margin) around its zero.
-        const double vHalf=std::abs(view.homing[5])-view.rangeMargin[1];
-        if(pose.eye_pitch!=0 && vHalf<=0) {view.message="Odsuniecie pionu w homingu nie wieksze niz margines"; return false;}
-        const double eyeV=std::clamp(pose.eye_pitch/EYE_INPUT_LIMIT,-1.0,1.0)*std::max(0.0,vHalf);
+        // Eye vertical: +/-EYE_INPUT_LIMIT -> +/-(eye_v_range/2 - margin) around its zero
+        // (manual homing: measured; automatic: back-off; none yet: back-off).
+        std::array<double,2> eyeV{};
+        for(int n=0;n<2;++n) {
+            const double span=view.eyeVRange[n]>0?view.eyeVRange[n]:2*std::abs(view.homing[5]);
+            const double half=span/2-view.rangeMargin[1];
+            if(pose.eye_pitch!=0 && half<=0) {view.message="Zakres pionu oczu nie wiekszy niz margines"; return false;}
+            eyeV[n]=std::clamp(pose.eye_pitch/EYE_INPUT_LIMIT,-1.0,1.0)*std::max(0.0,half);
+        }
         // Jaw slide: 0..JAW_SLIDE_INPUT_LIMIT -> margin..(jaw_range - margin).
         for(int n=0;n<2;++n) {
             const double slide=n==0?pose.jaw.slide_left:pose.jaw.slide_right;
@@ -400,7 +421,7 @@ public:
         if(!pose.jaw_reachable || !pose.mouth_reachable) {view.message="Pozycja poza zakresem IK";return false;}
         auto next=command;
         next[EYE_H[0]]=eyeH[0]; next[EYE_H[1]]=eyeH[1];
-        next[EYE_V[0]]=next[EYE_V[1]]=eyeV;
+        next[EYE_V[0]]=eyeV[0]; next[EYE_V[1]]=eyeV[1];
         next[JAW[0]]=jaw[0]; next[JAW[1]]=jaw[1];
         for(int n=0;n<6;++n) next[8+n]=pose.motor_neck[n];
         next[14]=next[15]=pose.servo_jaw_pitch;
@@ -498,6 +519,41 @@ public:
                 if((stage==1 || stage==3) && seconds>=view.homing[11]) nextStage=true;
                 if(stage==4) nextStage=true;
                 if(stage==5) finish=true;
+            } else if(mode==Mode::EyesManual) {
+                // Manual eye homing; the user jogs and confirms each end with "next".
+                // Pauses (homing[6], PWM 0) let the axes come to rest before each move and each ZERO.
+                //  0 horizontal to the first end (each eye, each direction), 1 vertical to the upper end,
+                //  2 vertical to the lower end, 3 pause, 4 vertical PI to the middle, 5 pause, 6 vertical ZERO,
+                //  7 horizontal to the second end, 8 pause, 9 horizontal PI to the middle, 10 pause,
+                //  11 horizontal ZERO, 12 finish.
+                // Arrival tolerance: the firmware hysteresis of the axis (vertical 0.5 deg).
+                const bool held=manualDirection && now-manualJogAt<std::chrono::milliseconds(250);
+                const bool userNext=manualNextRequest; manualNextRequest=false;
+                auto pwm=[&](int a) {return held && (manualAxes & (1u<<a))?double(view.jogPwm[a])*manualDirection:0.0;};
+                for(int i=0;i<2;++i) {
+                    const int h=EYE_H[i], v=EYE_V[i];
+                    if(stage<=8 || stage==10) {jogMask[h]=true;values[h]=(stage==0 || stage==7)?pwm(h):0;}
+                    if(stage==9) values[h]=midpoint[i];
+                    if(stage==11) {values[h]=0;zeroMask[h]=true;jogMask[h]=true;}
+                    if(stage<=3 || stage==5) {jogMask[v]=true;values[v]=(stage==1 || stage==2)?pwm(v):0;}
+                    if(stage==4) values[v]=verticalMid[i];
+                    if(stage==6) {values[v]=0;zeroMask[v]=true;jogMask[v]=true;}
+                }
+                if((stage==0 || stage==1 || stage==2 || stage==7) && userNext) nextStage=true;
+                if((stage==3 || stage==5 || stage==8 || stage==10) && seconds>=view.homing[6]) nextStage=true;
+                if(stage==4 || stage==9) {
+                    bool at=true;
+                    for(int i=0;i<2;++i) {
+                        const int a=stage==4?EYE_V[i]:EYE_H[i];
+                        at &= std::abs(measuredCommand(a)-values[a])<(stage==4?0.5:0.05);
+                    }
+                    if(at) nextStage=true;
+                    else if(seconds>view.homing[7]) {
+                        stopBoard(0,stage==4?"Homing reczny: brak dojazdu pionu do srodka":"Homing reczny: brak dojazdu poziomu do srodka");ready[0]=false;
+                    }
+                }
+                if(stage==6 || stage==11) nextStage=true;
+                if(stage==12) finish=true;
             } else {
                 // Eyes. The horizontal axes go to the first end and stay there (away from the
                 // centre, where the eyes may collide) while the vertical axes home; then they go
@@ -652,6 +708,27 @@ public:
         }
         if(finalMove) mode=Mode::Idle;
         if(resumeMove && mode==Mode::Idle) mode=Mode::Move;
+        if(nextStage && mode==Mode::EyesManual) {
+            if(stage==0) for(int n=0;n<2;++n) first[n]=measuredCommand(EYE_H[n]);
+            if(stage==1) for(int n=0;n<2;++n) top[n]=measuredCommand(EYE_V[n]);
+            if(stage==2) {
+                bool valid=true;
+                for(int n=0;n<2;++n) {
+                    bottom[n]=measuredCommand(EYE_V[n]);verticalMid[n]=(top[n]+bottom[n])/2;
+                    valid &= std::abs(top[n]-bottom[n])>0.05;
+                }
+                if(!valid) {view.message="Homing reczny: gorna i dolna krawedz pionu takie same";nextStage=false;}
+            }
+            if(stage==7) {
+                bool valid=true;
+                for(int n=0;n<2;++n) {
+                    second[n]=measuredCommand(EYE_H[n]);midpoint[n]=(first[n]+second[n])/2;
+                    valid &= std::abs(first[n]-second[n])>0.05;
+                }
+                if(!valid) {view.message="Homing reczny: krawedzie poziomu takie same";nextStage=false;}
+            }
+            if(nextStage) {++stage;stageStart=now;nextStage=false;}
+        }
         if(nextStage) {
             if(mode==Mode::Eyes && stage==3)
                 // Back off from the upper limit, opposite to the homing JOG direction.
@@ -668,13 +745,21 @@ public:
             ++stage;stageStart=now;
         }
         if(finish) {
+            if(mode==Mode::EyesManual) {
+                for(int n=0;n<2;++n) {view.eyeRange[n]=std::abs(first[n]-second[n]);view.eyeVRange[n]=std::abs(top[n]-bottom[n]);}
+                save();
+            }
             if(mode==Mode::Jaw) {for(int n=0;n<2;++n) view.jawRange[n]=std::abs(first[n]-second[n]);save();}
             if(mode==Mode::Eyes) {for(int n=0;n<2;++n) view.eyeRange[n]=std::abs(first[n]-second[n]);save();
-                kin.yaw_centre_left=kin.yaw_centre_right=0;kin.pitch_lower=0;}
+                kin.yaw_centre_left=kin.yaw_centre_right=0;kin.pitch_lower=0;
+                // Automatic homing: vertical travel = +/- back-off around its zero.
+                for(int n=0;n<2;++n) view.eyeVRange[n]=2*std::abs(view.homing[5]);
+                save();}
             mode=Mode::Idle;view.message="Zakonczono";
         }
         view.moving=mode==Mode::Move;view.jogging=mode==Mode::Jog;
-        view.procedure=mode==Mode::Eyes || mode==Mode::Jaw || mode==Mode::Tension;
+        view.procedure=mode==Mode::Eyes || mode==Mode::Jaw || mode==Mode::Tension || mode==Mode::EyesManual;
+        view.manualEyes=mode==Mode::EyesManual; view.stage=stage;
         return true;
     }
 };

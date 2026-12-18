@@ -1932,6 +1932,8 @@ static void drawPresetsTab(PoseState& pose, PresetStore& store, std::string& sta
     ImGui::TextUnformatted("Nazwa pozycji");
     ImGui::SetNextItemWidth(std::min(800.0f * scale, ImGui::GetContentRegionAvail().x));
     ImGui::InputText("##preset_name", nameBuffer, sizeof(nameBuffer));
+    // Editing the name keeps the selected preset (Nadpisz then renames it).
+    keepSelection |= ImGui::IsItemHovered() || ImGui::IsItemActive();
 
     ImGui::Spacing();
 
@@ -2049,8 +2051,88 @@ static void drawPresetsTab(PoseState& pose, PresetStore& store, std::string& sta
     if(ImGui::IsMouseClicked(0) && !keepSelection) selected=-1;
 }
 
+static bool manualEyesWindow=false;
+
+// Manual eye homing: one window, the current step described, jog buttons for that step and "next".
+static void drawManualEyesWindow(FtdiConnection& connection)
+{
+    if(!manualEyesWindow) return;
+    const float scale=uiScale();
+    const auto motion=connection.motionView();
+    const bool running=motion.procedure && motion.manualEyes;
+    ImGui::SetNextWindowSize(ImVec2(620.0f*scale,0),ImGuiCond_Appearing);
+    bool open=true;
+    if(!ImGui::Begin(u8"Homing ręczny oczu",&open,ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        if(!open) {if(running) connection.cancelManual();manualEyesWindow=false;}
+        return;
+    }
+    static const char* const steps[]={
+        u8"Krok 1/5: przesuń poziom każdego oka do pierwszej krawędzi (oko zostanie tam do kroku 5). Potem kliknij Następny krok.",
+        u8"Krok 2/5: podnieś piony do górnej krawędzi. Potem kliknij Następny krok.",
+        u8"Krok 3/5: opuść piony do dolnej krawędzi. Potem kliknij Następny krok.",
+        u8"Program: pauza, piony się zatrzymują...",
+        u8"Program: piony jadą na środek zakresu...",
+        u8"Program: pauza przed zerowaniem pionów...",
+        u8"Program: zerowanie pionów...",
+        u8"Krok 4/5: przesuń poziom każdego oka do drugiej krawędzi. Potem kliknij Następny krok.",
+        u8"Krok 5/5 - program: pauza, poziomy się zatrzymują...",
+        u8"Krok 5/5 - program: poziomy jadą na środek zakresu...",
+        u8"Krok 5/5 - program: pauza przed zerowaniem poziomów...",
+        u8"Program: zerowanie poziomów...",
+        u8"Program: zapis zakresów..."};
+    ImGui::PushTextWrapPos(600.0f*scale);
+    if(running) ImGui::TextWrapped("%s",steps[std::clamp(motion.stage,0,12)]);
+    else ImGui::TextWrapped(u8"Homing ręczny nie jest uruchomiony. %s",motion.message.c_str());
+    if(running && !motion.message.empty() && motion.message!="Homing reczny oczu") ImGui::TextWrapped("%s",motion.message.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+    // Jog: held button -> axis and direction; nothing held -> stop.
+    uint16_t axes=0; int direction=0;
+    auto jogButton=[&](const char* label,uint16_t mask,int dir) {
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(0.1f,0.65f,0.2f,1));
+        ImGui::Button(label,ImVec2(120.0f*scale,50.0f*scale));
+        ImGui::PopStyleColor();
+        if(ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {axes=mask;direction=dir;}
+    };
+    const int stage=running?motion.stage:-1;
+    if(stage==0 || stage==7) {
+        const char* names[2]={"Lewe oko","Prawe oko"};
+        const int axis[2]={0,2};
+        for(int i=0;i<2;++i) {
+            ImGui::PushID(i);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text(u8"%s poziom: %.3f",names[i],motion.position[axis[i]]);
+            ImGui::SameLine(260.0f*scale);
+            jogButton(u8"< Jog -",uint16_t(1u<<axis[i]),-1);ImGui::SameLine();
+            jogButton(u8"Jog + >",uint16_t(1u<<axis[i]),1);
+            ImGui::PopID();
+        }
+    }
+    if(stage==1 || stage==2) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text(u8"Piony: lewy %.3f, prawy %.3f",motion.position[1],motion.position[3]);
+        ImGui::SameLine(260.0f*scale);
+        jogButton(u8"W górę",uint16_t((1u<<1)|(1u<<3)),1);ImGui::SameLine();
+        jogButton(u8"W dół",uint16_t((1u<<1)|(1u<<3)),-1);
+    }
+    connection.requestJog(axes,direction>0,direction<0);
+    ImGui::Separator();
+    ImGui::BeginDisabled(!(stage==0 || stage==1 || stage==2 || stage==7));
+    if(ImGui::Button(u8"Następny krok",ImVec2(200.0f*scale,40.0f*scale))) connection.manualNext();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if(running) {if(ImGui::Button("Anuluj",ImVec2(150.0f*scale,40.0f*scale))) connection.cancelManual();}
+    else if(ImGui::Button("Zamknij",ImVec2(150.0f*scale,40.0f*scale))) manualEyesWindow=false;
+    if(!running) ImGui::Text(u8"Zakres poziomu: lewe %.3f, prawe %.3f; pionu: lewe %.3f, prawe %.3f",
+        motion.eyeRange[0],motion.eyeRange[1],motion.eyeVRange[0],motion.eyeVRange[1]);
+    ImGui::End();
+    if(!open) {if(running) connection.cancelManual();manualEyesWindow=false;}
+}
+
 static void drawHomingTab(FtdiConnection& connection)
 {
+    drawManualEyesWindow(connection);
     const float scale=uiScale();
     const ImVec2 buttonSize(320.0f*scale,40.0f*scale);
     ImGui::TextUnformatted("Ustawienia zapisywane w config.csv. Wpis zatwierdz Enterem.");
@@ -2081,7 +2163,7 @@ static void drawHomingTab(FtdiConnection& connection)
         const std::string homingName=title;
         if(homingName=="Homing oczu" || homingName=="Homing szcz\u0119ki") {
             const bool eyes=homingName=="Homing oczu";
-            const char* labels[]={"Poziom: JOG pierwszy kierunek", "Poziom: JOG drugi kierunek", "Pion: JOG w gore", "Poziom: czas jazdy w kazdym kierunku [s]", "Pion: czas jazdy w gore [s]", "Pion: zjazd od gornej granicy [jednostki ESP]", "Pauza po zatrzymaniu [s]", "Limit czasu dojazdu do pozycji [s]", "Posuw: JOG pierwszy kierunek", "Posuw: JOG drugi kierunek", "Posuw: czas jazdy w kazdym kierunku [s]", "Pauza posuwu [s]"};
+            const char* labels[]={"Poziom: JOG pierwszy kierunek", "Poziom: JOG drugi kierunek", "Pion: JOG w gore", "Poziom: czas jazdy w kazdym kierunku [s]", "Pion: czas jazdy w gore [s]", "Pion: zjazd od gornej granicy [deg]", "Pauza po zatrzymaniu [s]", "Limit czasu dojazdu do pozycji [s]", "Posuw: JOG pierwszy kierunek", "Posuw: JOG drugi kierunek", "Posuw: czas jazdy w kazdym kierunku [s]", "Pauza posuwu [s]"};
             ImGui::BeginDisabled(motion.moving || motion.procedure || motion.jogging);
             for(int i=eyes?0:8;i<(eyes?8:12);++i) {
                 double value=motion.homing[i];
@@ -2094,6 +2176,11 @@ static void drawHomingTab(FtdiConnection& connection)
         if(ImGui::Button(title, buttonSize)) {
             const std::string name=title;
             connection.requestHoming(name=="Homing oczu"?MotionControl::Mode::Eyes:name=="Homing szczęki"?MotionControl::Mode::Jaw:MotionControl::Mode::Tension);
+        }
+        // Eyes: manual homing next to the automatic one (window, the user jogs to each end).
+        if(std::string(title)=="Homing oczu") {
+            ImGui::SameLine();
+            if(ImGui::Button(u8"Homing ręczny oczu",buttonSize)) {connection.requestManualEyes();manualEyesWindow=true;}
         }
         ImGui::EndDisabled();
         ImGui::Spacing();
