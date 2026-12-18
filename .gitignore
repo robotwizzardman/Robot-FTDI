@@ -13,3 +13,6 @@
 /imu_debug.csv
 /ftdi_timing.csv
 /output.csv
+
+imgui.ini
+.vscode/
