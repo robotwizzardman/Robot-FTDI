@@ -3,11 +3,11 @@
 #   1) regula udev dla FT232H (make udev, pyta o haslo sudo),
 #   2) budowanie programu (make),
 #   3) skrot na pulpicie.
-# Uruchomienie: bash tools/linux/install.sh
+# Uruchomienie: bash instalator_linux.sh
 
 set -e
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR"
 
 echo "== Regula udev =="

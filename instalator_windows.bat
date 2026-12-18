@@ -5,7 +5,7 @@ rem   2) skrot "Robot FTDI" na pulpicie z ikona glowy.
 rem Uruchomienie: dwuklik na tym pliku.
 
 setlocal
-cd /d "%~dp0..\.."
+cd /d "%~dp0"
 
 echo == Budowanie ==
 make
